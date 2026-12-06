@@ -816,6 +816,9 @@ class NormalProfileDock(QDockWidget):
         self._profile_chainages  = []
         self._profile_data_store = {}
         self._plot_cols_per_ax   = {}   # {axis_index: [col_name, ...]} in plot order
+        self._last_col_meta      = {}   # col_meta from the most recent _plot() call
+        self._legend_inline_editor    = None  # _InlineValueEdit floating over a legend label, or None
+        self._legend_inline_commit_fn = None
         self._pan_press_px       = None
         self._pan_xlim0          = None
         self._pan_ylim0          = None
@@ -1300,7 +1303,7 @@ class NormalProfileDock(QDockWidget):
         on_data_change  = self._trigger_update if on_data_change is None else on_data_change
         on_style_change = self._refresh_plot if on_style_change is None else on_style_change
 
-        row = {'_col': None}
+        row = {'_col': None, 'legend_label': None}
         frame = QFrame()
         frame.setStyleSheet(
             'QFrame{border:1px solid #BDBDBD;border-radius:3px;margin-top:2px;}'
@@ -1774,6 +1777,18 @@ class NormalProfileDock(QDockWidget):
             auto_cb.setEnabled(i == 0)
             auto_cb.stateChanged.connect(lambda _state, idx=i: self._on_win_auto_changed(idx))
 
+            legend_cb = QCheckBox('Legend')
+            legend_cb.setChecked(True)
+            legend_cb.setToolTip('Show/hide the legend for this window')
+            legend_cb.stateChanged.connect(self._refresh_plot)
+
+            freeze_cb = QCheckBox('Freeze')
+            freeze_cb.setChecked(False)
+            freeze_cb.setToolTip(
+                'Stop the legend showing live hover values for this window,\n'
+                'so its entries hold still and can be double-clicked to rename.'
+            )
+
             ymin_sp = QDoubleSpinBox()
             ymin_sp.setRange(-9999999, 9999999)
             ymin_sp.setValue(0.0); ymin_sp.setDecimals(2)
@@ -1788,6 +1803,8 @@ class NormalProfileDock(QDockWidget):
 
             row.addWidget(en_cb)
             row.addWidget(auto_cb)
+            row.addWidget(legend_cb)
+            row.addWidget(freeze_cb)
             row.addWidget(QLabel('Y:')); row.addWidget(ymin_sp)
             row.addWidget(QLabel('–')); row.addWidget(ymax_sp)
             row.addStretch()
@@ -1835,6 +1852,8 @@ class NormalProfileDock(QDockWidget):
 
             self._win_cfgs.append({
                 'enabled_cb': en_cb, 'auto_cb': auto_cb,
+                'legend_cb':  legend_cb,
+                'freeze_cb':  freeze_cb,
                 'ymin': ymin_sp,    'ymax': ymax_sp,
                 'name_edit': name_edit,
                 'col_combo': col_combo,
@@ -2541,6 +2560,7 @@ class NormalProfileDock(QDockWidget):
                 'linestyle': row['ls_combo'].currentData(),
                 'linewidth': row['lw_spin'].value() if 'lw_spin' in row else 1.5,
                 'alpha':     row['al_spin'].value() / 100.0 if 'al_spin' in row else 1.0,
+                'label':     row.get('legend_label') or None,
             }
 
         for vec in vector_rows:
@@ -2560,6 +2580,7 @@ class NormalProfileDock(QDockWidget):
                     'linestyle': zf['ls_combo'].currentData() if 'ls_combo' in zf else '-',
                     'linewidth': zf['lw_spin'].value() if 'lw_spin' in zf else 1.5,
                     'alpha':     zf['al_spin'].value() / 100.0 if 'al_spin' in zf else 1.0,
+                    'label':     zf.get('legend_label') or None,
                 }
 
         return raster_entries, vector_entries, col_meta
@@ -2576,6 +2597,7 @@ class NormalProfileDock(QDockWidget):
                     'linestyle': row['ls_combo'].currentData(),
                     'linewidth': row['lw_spin'].value() if 'lw_spin' in row else 1.5,
                     'alpha':     row['al_spin'].value() / 100.0 if 'al_spin' in row else 1.0,
+                    'label':     row.get('legend_label') or None,
                 }
         for vec in vector_rows:
             for zf in vec['z_fields']:
@@ -2586,6 +2608,7 @@ class NormalProfileDock(QDockWidget):
                         'linestyle': zf['ls_combo'].currentData() if 'ls_combo' in zf else '-',
                         'linewidth': zf['lw_spin'].value() if 'lw_spin' in zf else 1.5,
                         'alpha':     zf['al_spin'].value() / 100.0 if 'al_spin' in zf else 1.0,
+                        'label':     zf.get('legend_label') or None,
                     }
         return meta
 
@@ -2846,6 +2869,13 @@ class NormalProfileDock(QDockWidget):
     # ------------------------------------------------------------------ mouse / hover
 
     def _on_mouse_press(self, event):
+        if event.button == 1:
+            _lgd_hit = self._hit_test_legend(event)
+            if _lgd_hit is not None:
+                if event.dblclick:
+                    self._edit_legend_label(*_lgd_hit)
+                return   # swallow single clicks on legend text too — never
+                         # falls through to break/cursor/sketch placement
         if event.button == 2 and event.inaxes is self.ax:
             self._pan_press_px  = (event.x, event.y)
             self._pan_xlim0     = self.ax.get_xlim()
@@ -2940,6 +2970,124 @@ class NormalProfileDock(QDockWidget):
                 and event.inaxes is not None
                 and event.xdata is not None and event.ydata is not None):
             self._sketch_on_press(event)
+
+    # ------------------------------------------------------------ legend labels
+
+    def _hit_test_legend(self, event):
+        """Return (ax_index, text_index, col) if the press event lands on a
+        legend text in any active profile-window axis, else None. Checked
+        before any other button-1 handling so a click on the legend never
+        also places a chainage cursor / adds a break / starts a sketch."""
+        all_p = [self.ax] + self._extra_axes
+        for j, ax_j in enumerate(all_p):
+            if event.inaxes is not ax_j:
+                continue
+            lgd = ax_j.get_legend()
+            if lgd is None:
+                return None
+            cols = self._plot_cols_per_ax.get(j, [])
+            for k, txt in enumerate(lgd.get_texts()):
+                if k >= len(cols):
+                    break
+                contains, _ = txt.contains(event)
+                if contains:
+                    return (j, k, cols[k])
+            return None
+        return None
+
+    def _legend_row_for_col(self, col):
+        """Find the row/z-field dict that owns this column key, in
+        whichever row lists the currently active tab's chart was built
+        from — the same lists _refresh_plot() passes to _collect_plot_meta
+        for that tab."""
+        if self._active_tab == _TAB_EMBANK:
+            raster_rows, vector_rows = self._embank_raster_rows, []
+        elif self._active_tab == _TAB_CHANNEL:
+            raster_rows, vector_rows = self._terrain_raster_rows, []
+        else:
+            raster_rows, vector_rows = self._raster_rows, self._vector_rows
+        for row in raster_rows:
+            if row.get('_col') == col:
+                return row
+        for vec in vector_rows:
+            for zf in vec['z_fields']:
+                if zf.get('_col') == col:
+                    return zf
+        return None
+
+    def _edit_legend_label(self, ax_idx, text_idx, col):
+        all_p = [self.ax] + self._extra_axes
+        if ax_idx >= len(all_p):
+            return
+        lgd = all_p[ax_idx].get_legend()
+        if lgd is None:
+            return
+        texts = lgd.get_texts()
+        if text_idx >= len(texts):
+            return
+        current = self._last_col_meta.get(col, {}).get('label') or _prune_mid(col)
+        self._open_legend_inline_editor(
+            texts[text_idx], current,
+            lambda text, c=col: self._commit_legend_label(c, text))
+
+    def _commit_legend_label(self, col, text):
+        row = self._legend_row_for_col(col)
+        if row is None:
+            return
+        row['legend_label'] = text.strip() or None
+        self._refresh_plot()
+
+    def _open_legend_inline_editor(self, artist, initial_text, commit_fn):
+        """Float a small QLineEdit directly over the clicked legend label's
+        own rendered position — same technique as
+        _open_terrain_inline_editor, generalised for any legend text."""
+        self._close_legend_inline_editor(commit=False)
+        try:
+            renderer = self.canvas_plot.get_renderer()
+            bbox = artist.get_window_extent(renderer)
+        except Exception:
+            return
+        canvas_h = self.canvas_plot.height()
+        x = max(0, int(bbox.x0) - 4)
+        y = max(0, int(canvas_h - bbox.y1) - 3)
+        w = max(70, int(bbox.width) + 20)
+        h = max(20, int(bbox.height) + 8)
+
+        editor = _InlineValueEdit(self.canvas_plot)
+        editor.setText(initial_text)
+        editor.setGeometry(x, y, w, h)
+        editor.setAlignment(Qt.AlignmentFlag.AlignLeft if hasattr(Qt, 'AlignmentFlag') else Qt.AlignLeft)
+        editor.setStyleSheet(
+            'background:#FFFDE7;border:2px solid #F57F17;'
+            'font-size:8pt;font-weight:bold;padding:0px;'
+        )
+        editor.editingFinished.connect(lambda: self._close_legend_inline_editor(commit=True))
+        editor.escapePressed.connect(lambda: self._close_legend_inline_editor(commit=False))
+        self._legend_inline_editor    = editor
+        self._legend_inline_commit_fn = commit_fn
+        editor.show()
+        editor.setFocus()
+        editor.selectAll()
+
+    def _close_legend_inline_editor(self, commit):
+        editor = self._legend_inline_editor
+        if editor is None:
+            return
+        self._legend_inline_editor = None
+        fn = self._legend_inline_commit_fn
+        self._legend_inline_commit_fn = None
+        try:
+            editor.blockSignals(True)
+            text = editor.text()
+        except Exception:
+            text = None
+        try:
+            editor.setParent(None)
+            editor.deleteLater()
+        except Exception:
+            pass
+        if commit and fn is not None and text is not None:
+            fn(text)
 
     def _find_terrain_break_near(self, xdata, ydata, tol_px=8):
         """Nearest break-point index within tol_px SCREEN pixels of a
@@ -3907,11 +4055,23 @@ class NormalProfileDock(QDockWidget):
                     f = float(v); return f if np.isfinite(f) else None
                 except (TypeError, ValueError): return None
 
-            # Update live values in legend texts for every profile window
+            # Update live values in legend texts for every profile window —
+            # unless that window's 'Freeze' checkbox is on. The live
+            # '[value]' suffix changes the text's rendered width on every
+            # mouse-move, which makes the legend's own auto-fitted frame
+            # resize right under the cursor — in practice the box keeps
+            # "running away" before a double-click can land on it, so
+            # 'Freeze' gives an explicit, reliable way to hold it still
+            # first (rather than relying on detecting that the mouse is
+            # already over a box whose position is itself what's moving).
             _all_p = [self.ax] + self._extra_axes
             for _j, _ax in enumerate(_all_p):
                 _lgd = _ax.get_legend()
                 if _lgd is None:
+                    continue
+                _cfg_j = self._win_cfgs[_j] if _j < len(self._win_cfgs) else None
+                if _cfg_j is not None and _cfg_j.get('freeze_cb') is not None \
+                        and _cfg_j['freeze_cb'].isChecked():
                     continue
                 _cols  = self._plot_cols_per_ax.get(_j, [])
                 _texts = _lgd.get_texts()
@@ -3921,7 +4081,8 @@ class NormalProfileDock(QDockWidget):
                     _vals = self._profile_data_store.get(_col, [])
                     _v    = _fv(_vals[_hi]) if _hi < len(_vals) else None
                     _vs   = f'{_v:.3f}' if _v is not None else '—'
-                    _texts[_k].set_text(f'{_prune_mid(_col)} [{_vs}]')
+                    _base = self._last_col_meta.get(_col, {}).get('label') or _prune_mid(_col)
+                    _texts[_k].set_text(f'{_base} [{_vs}]')
 
         self.canvas_plot.draw_idle()
 
@@ -4037,7 +4198,8 @@ class NormalProfileDock(QDockWidget):
                     for _k, _col in enumerate(_cols):
                         if _k >= len(_texts):
                             break
-                        _texts[_k].set_text(_prune_mid(_col))
+                        _texts[_k].set_text(
+                            self._last_col_meta.get(_col, {}).get('label') or _prune_mid(_col))
             except Exception:
                 pass
             self.canvas_plot.draw_idle()
@@ -5272,7 +5434,7 @@ class NormalProfileDock(QDockWidget):
         _auto_ls = ['-', '--', ':', '-.']
         _pos  = len(vec['z_fields'])
         hex_c = vec['z_fields'][0]['color'].name() if _pos > 0 else self._next_color()
-        zf = {'color': QColor(hex_c), '_col': None}
+        zf = {'color': QColor(hex_c), '_col': None, 'legend_label': None}
         w = QWidget()
         h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(3)
         tog = QCheckBox(); tog.setChecked(True)
@@ -17051,6 +17213,7 @@ class NormalProfileDock(QDockWidget):
     # ------------------------------------------------------------------ plot
 
     def _plot(self, chainages, profile_data, col_meta):
+        self._last_col_meta = col_meta
         if self._sketch_pending_specs is not None:
             _sketch_save = self._sketch_pending_specs
             self._sketch_pending_specs = None
@@ -17147,10 +17310,17 @@ class NormalProfileDock(QDockWidget):
                 lw    = meta.get('linewidth', 1.5)
                 alpha = meta.get('alpha', 1.0)
                 ys    = np.array([v if v is not None else np.nan for v in vals], dtype=float)
-                ax_j.plot(xs, ys, label=_prune_mid(col), color=color.name(),
+                ax_j.plot(xs, ys, label=meta.get('label') or _prune_mid(col), color=color.name(),
                           linewidth=lw, linestyle=ls, alpha=alpha)
                 self._plot_cols_per_ax.setdefault(j, []).append(col)
-            ax_j.legend(fontsize=8, loc='best')
+            if cfg_j is None or cfg_j.get('legend_cb') is None or cfg_j['legend_cb'].isChecked():
+                # Fixed corner, NOT loc='best' — matplotlib recomputes a
+                # 'best' legend's position on every single draw (it tries
+                # to dodge the data), so with the cursor vline and ΔY
+                # annotation moving on every hover tick, the box itself
+                # was relocating under the pointer and could never be
+                # double-clicked. A fixed corner never moves.
+                ax_j.legend(fontsize=8, loc='upper right')
 
         # Per-window Y limits — each window scales to its own visible columns only
         for j, ax_j in enumerate(all_p):
@@ -17347,6 +17517,8 @@ class XSectionDialog(QDialog):
         self._cf_ann        = None        # compat ref (= _cf_anns[0])
         self._cf_anns       = []          # one per axis
         self._cf_pairs      = []          # [(cf1, cf2), ...] per window
+        self._xs_legend_inline_editor    = None  # _InlineValueEdit over a legend label, or None
+        self._xs_legend_inline_commit_fn = None
 
         self._resample_timer = QTimer(self)
         self._resample_timer.setSingleShot(True)
@@ -17551,6 +17723,7 @@ class XSectionDialog(QDialog):
             self.canvas_xs.installEventFilter(self.parent_dock._ctrl_tracker)
             self.canvas_xs.mpl_connect('motion_notify_event', self._on_hover)
             self.canvas_xs.mpl_connect('axes_leave_event',    self._on_leave)
+            self.canvas_xs.mpl_connect('button_press_event',   self._xs_on_legend_press)
             self.canvas_xs.mpl_connect('button_press_event',   self._xs_sketch_on_press)
             self.canvas_xs.mpl_connect('motion_notify_event',  self._xs_sketch_on_motion)
             self.canvas_xs.mpl_connect('button_release_event', self._xs_sketch_on_release)
@@ -17896,7 +18069,8 @@ class XSectionDialog(QDialog):
                 lw    = meta.get('linewidth', 1.5)
                 alpha = meta.get('alpha', 1.0)
                 ys = np.array([v if v is not None else np.nan for v in vals], dtype=float)
-                ax_j.plot(xs, ys, label=col, color=color, linewidth=lw, linestyle=ls, alpha=alpha)
+                ax_j.plot(xs, ys, label=meta.get('label') or _prune_mid(col),
+                          color=color, linewidth=lw, linestyle=ls, alpha=alpha)
                 vis_cols_j.append(col)
             self._xs_vcols_per_win[j] = vis_cols_j
 
@@ -17917,8 +18091,9 @@ class XSectionDialog(QDialog):
 
             ax_j.set_ylabel(win_label or 'Z value', fontsize=9)
             ax_j.grid(True, alpha=0.3)
-            if vis_cols_j:
-                ax_j.legend(fontsize=8, loc='best')
+            _show_lgd = cfg_j is None or cfg_j.get('legend_cb') is None or cfg_j['legend_cb'].isChecked()
+            if vis_cols_j and _show_lgd:
+                ax_j.legend(fontsize=8, loc='upper right')   # fixed corner — see _plot()'s own note
 
             # Hover cursor vline (hidden until mouse enters)
             vl = ax_j.axvline(x=0, color='#D32F2F', linewidth=0.8,
@@ -18029,10 +18204,18 @@ class XSectionDialog(QDialog):
                 f'(x, y) = ({_x_disp}, {_y_disp})' if _y_disp else f'x = {_x_disp} m')
             self._lbl_xy.setVisible(True)
 
-        # Update legend on every axis with interpolated values
+        # Update legend on every axis with interpolated values — unless
+        # that window's 'Freeze' checkbox (shared with the main dock's
+        # Profile Windows config) is on, same reasoning as the main
+        # chart's _on_chart_hover.
+        pdock = self.parent_dock
         for jj, ax_jj in enumerate(all_xs):
             lgd = ax_jj.get_legend()
             if not lgd:
+                continue
+            _cfg_jj = pdock._win_cfgs[jj] if jj < len(pdock._win_cfgs) else None
+            if _cfg_jj is not None and _cfg_jj.get('freeze_cb') is not None \
+                    and _cfg_jj['freeze_cb'].isChecked():
                 continue
             vis_jj = self._xs_vcols_per_win[jj] if jj < len(self._xs_vcols_per_win) else []
             texts  = lgd.get_texts()
@@ -18042,7 +18225,8 @@ class XSectionDialog(QDialog):
                 vals = self._xs_data.get(col, [])
                 ys   = np.array([v if v is not None else np.nan for v in vals], dtype=float)
                 v    = float(np.interp(x, xs, ys))
-                texts[i].set_text(f'{col} [{v:.3f}]' if np.isfinite(v) else col)
+                base = self._xs_meta.get(col, {}).get('label') or _prune_mid(col)
+                texts[i].set_text(f'{base} [{v:.3f}]' if np.isfinite(v) else base)
 
         # ΔY per window
         for jj, cf_ann_jj in enumerate(self._cf_anns):
@@ -18098,7 +18282,7 @@ class XSectionDialog(QDialog):
             texts  = lgd.get_texts()
             for i, col in enumerate(vis_jj):
                 if i < len(texts):
-                    texts[i].set_text(col)
+                    texts[i].set_text(self._xs_meta.get(col, {}).get('label') or _prune_mid(col))
         # Hide hover point on map canvas
         if self._xs_hover_band is not None:
             try:
@@ -18106,6 +18290,123 @@ class XSectionDialog(QDialog):
             except Exception:
                 pass
         self.canvas_xs.draw_idle()
+
+    # ------------------------------------------------------------ legend labels
+
+    def _xs_on_legend_press(self, event):
+        if event.button != 1 or self._xs_sketch_mode is not None:
+            return
+        hit = self._xs_hit_test_legend(event)
+        if hit is not None and event.dblclick:
+            self._xs_edit_legend_label(*hit)
+
+    def _xs_hit_test_legend(self, event):
+        all_xs = [self.ax] + self._xs_extra_axes
+        for j, ax_j in enumerate(all_xs):
+            if event.inaxes is not ax_j:
+                continue
+            lgd = ax_j.get_legend()
+            if lgd is None:
+                return None
+            cols = self._xs_vcols_per_win[j] if j < len(self._xs_vcols_per_win) else []
+            for k, txt in enumerate(lgd.get_texts()):
+                if k >= len(cols):
+                    break
+                contains, _ = txt.contains(event)
+                if contains:
+                    return (j, k, cols[k])
+            return None
+        return None
+
+    def _xs_edit_legend_label(self, ax_idx, text_idx, col):
+        all_xs = [self.ax] + self._xs_extra_axes
+        if ax_idx >= len(all_xs):
+            return
+        lgd = all_xs[ax_idx].get_legend()
+        if lgd is None:
+            return
+        texts = lgd.get_texts()
+        if text_idx >= len(texts):
+            return
+        current = self._xs_meta.get(col, {}).get('label') or _prune_mid(col)
+        self._open_xs_legend_inline_editor(
+            texts[text_idx], current,
+            lambda text, c=col: self._xs_commit_legend_label(c, text))
+
+    def _xs_commit_legend_label(self, col, text):
+        """Writes back to the SAME raster/vector row the main dock's Layer
+        Profile tab built this column from (this dialog only ever samples
+        self.parent_dock's default row lists — see _refresh_data) so the
+        label stays in sync wherever this column shows up."""
+        pdock = self.parent_dock
+        row = None
+        for r in pdock._raster_rows:
+            if r.get('_col') == col:
+                row = r
+                break
+        if row is None:
+            for vec in pdock._vector_rows:
+                for zf in vec['z_fields']:
+                    if zf.get('_col') == col:
+                        row = zf
+                        break
+                if row is not None:
+                    break
+        if row is None:
+            return
+        row['legend_label'] = text.strip() or None
+        self._refresh_cutfill()
+        if pdock._active_tab == _TAB_LAYER:
+            pdock._refresh_plot()
+
+    def _open_xs_legend_inline_editor(self, artist, initial_text, commit_fn):
+        self._close_xs_legend_inline_editor(commit=False)
+        try:
+            renderer = self.canvas_xs.get_renderer()
+            bbox = artist.get_window_extent(renderer)
+        except Exception:
+            return
+        canvas_h = self.canvas_xs.height()
+        x = max(0, int(bbox.x0) - 4)
+        y = max(0, int(canvas_h - bbox.y1) - 3)
+        w = max(70, int(bbox.width) + 20)
+        h = max(20, int(bbox.height) + 8)
+
+        editor = _InlineValueEdit(self.canvas_xs)
+        editor.setText(initial_text)
+        editor.setGeometry(x, y, w, h)
+        editor.setAlignment(Qt.AlignmentFlag.AlignLeft if hasattr(Qt, 'AlignmentFlag') else Qt.AlignLeft)
+        editor.setStyleSheet(
+            'background:#FFFDE7;border:2px solid #F57F17;'
+            'font-size:8pt;font-weight:bold;padding:0px;'
+        )
+        editor.editingFinished.connect(lambda: self._close_xs_legend_inline_editor(commit=True))
+        editor.escapePressed.connect(lambda: self._close_xs_legend_inline_editor(commit=False))
+        self._xs_legend_inline_editor    = editor
+        self._xs_legend_inline_commit_fn = commit_fn
+        editor.show()
+        editor.setFocus()
+        editor.selectAll()
+
+    def _close_xs_legend_inline_editor(self, commit):
+        editor = self._xs_legend_inline_editor
+        if editor is None:
+            return
+        self._xs_legend_inline_editor = None
+        fn = self._xs_legend_inline_commit_fn
+        self._xs_legend_inline_commit_fn = None
+        try:
+            editor.blockSignals(True)
+            text = editor.text()
+        except Exception:
+            text = None
+        try:
+            editor.setParent(None)
+            editor.deleteLater()
+        except Exception:
+            pass
+        if commit and fn is not None and text is not None:
+            fn(text)
 
     # ------------------------------------------------------------------ sketch
 
