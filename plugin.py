@@ -45,6 +45,7 @@ from qgis.core import (
     QgsVectorFileWriter, QgsFields, QgsField, QgsFeature, QgsVectorLayer,
     QgsCoordinateReferenceSystem, QgsProcessingUtils, QgsFeedback,
     QgsCoordinateTransform, QgsProviderRegistry,
+    QgsMessageLog, QgsMarkerSymbol, QgsProperty,
 )
 from qgis.analysis import QgsInterpolator, QgsTinInterpolator, QgsGridFileWriter
 
@@ -122,6 +123,7 @@ except AttributeError:
 # place that checks 'which tab is this' throughout the file. Layer
 # Profile is always first (0).
 _TAB_LAYER   = 0   # Layer Profile
+_TAB_NETWORK = 1   # Network Profile (pipe-network long-section)
 
 try:
     _RASTER_FILTER = QgsMapLayerProxyModel.Filter.RasterLayer
@@ -201,7 +203,7 @@ if MATPLOTLIB_AVAILABLE:
         except ImportError:
             _NavToolbar = None
 
-from .profile_line_tool import ProfileLineTool
+from .profile_line_tool import ProfileLineTool, PipeChainTool
 from . import aptool_style as _style
 
 _CHART_COLORS = [
@@ -891,6 +893,46 @@ class NormalProfileDock(QDockWidget):
 
         self.ax_xsec = None
 
+        # ---- Network Profile (pipe chain) state --------------------------
+        self._nwk_chain          = []     # ordered list of pipe dicts, US -> DS
+        self._nwk_insert_ends    = []     # parallel stack: 'end'/'start' per click, for Undo
+        self._nwk_perm_band      = None   # QgsRubberBand showing the built chain
+        self._nwk_map_tool       = PipeChainTool(self.canvas)
+        self._nwk_raster_rows    = []      # ground-overlay raster rows (own list —
+        self._nwk_vector_rows    = []      # kept separate from the Layer Profile tab's own
+        self._nwk_manhole_artists = []     # matplotlib artists drawn on top of _plot()
+        self._nwk_pipe_artists    = []     # ditto, for the pipe barrel/labels
+        self._nwk_manhole_info    = []
+        self._nwk_flow_arrow_layer    = None  # auto-built flow-direction arrow layer
+        self._nwk_flow_watched_layers = []    # pipe/node layers currently wired for live-edit refresh
+        # One flag per label category (not one blanket on/off) — toggled from
+        # a small row under the chart, only shown on the Network Profile tab;
+        # see _build_nwk_label_toggle_row(). Kept as separate flags, not a
+        # dict, since each is checked directly in a hot per-artist draw loop.
+        self._nwk_show_slope    = True   # pipe slope %
+        self._nwk_show_diameter = True   # pipe diameter (mm) + ⌀
+        self._nwk_show_dti      = True   # manhole Depth To Invert
+        self._nwk_show_id       = True   # manhole/node ID
+
+        # Ghost profile: other pipes joining a manhole ALONG the chain from
+        # a different direction (not part of the chain itself). Manholes
+        # that have one are highlighted (hatched) on the chart; clicking
+        # one shows/hides its own ghost — only ever one at a time, per the
+        # explicit request that many-at-once looked cluttered.
+        self._nwk_ghost_depth      = 2      # pipes upstream to trace, once selected
+        self._nwk_ghost_candidates = []      # [(node_id, chainage), ...] this build
+        self._nwk_selected_ghost_manhole = None   # (node_id, chainage) or None
+        self._nwk_ghost_map_band = None   # QgsRubberBand: square marker on the selected manhole
+        self._nwk_ghost_pipe_band = None  # QgsRubberBand: the currently-shown ghost pipe(s), cyan
+        # A junction can have more than one other pipe joining it (a real
+        # fork) — only ONE is ever drawn at a time (same "avoid clutter"
+        # reasoning as showing only one manhole's ghost at all), and this
+        # picks WHICH of them, stepped one at a time via the 'branch'
+        # spinner rather than shown all together.
+        self._nwk_ghost_branch_index = 0
+        self._nwk_map_tool.pipe_clicked.connect(self._on_pipe_clicked)
+        self._nwk_map_tool.chain_finished.connect(self._on_nwk_chain_finished)
+
         self._hover_band = QgsRubberBand(self.canvas, _POINT_GEOM)
         self._hover_band.setColor(QColor(211, 47, 47, 230))
         self._hover_band.setIcon(_ICON_CIRCLE)
@@ -902,6 +944,13 @@ class NormalProfileDock(QDockWidget):
 
         self._build_ui()
         self.visibilityChanged.connect(self._on_visibility_changed)
+
+        # Pipe/Node layer combos can already show a layer right after the UI
+        # is built (QgsMapLayerComboBox auto-selects the first matching
+        # layer in the project), which may or may not fire layerChanged
+        # depending on timing — build once explicitly so flow arrows show
+        # up immediately rather than only after the user touches a dropdown.
+        self._rewire_flow_arrow_watch()
 
     # ------------------------------------------------------------------ colour
 
@@ -1058,6 +1107,7 @@ class NormalProfileDock(QDockWidget):
 
     def _on_tab_changed(self, idx):
         self._active_tab = idx
+        is_network = (idx == _TAB_NETWORK)
         # Clear all profile state — the tab starts fresh.
         self.profile_geom = None
         if self._perm_band:
@@ -1070,6 +1120,17 @@ class NormalProfileDock(QDockWidget):
             self.canvas.unsetMapTool(self._map_tool)
         self._map_tool.reset()
         self.btn_draw.setChecked(False)
+        # Leaving (or re-entering) Network Profile: stop its own map tool
+        # and drop whatever chain was built, same "fresh start per tab"
+        # convention as Layer Profile's own line/state above. Unset the
+        # map tool directly (rather than via _toggle_nwk_pipe_tool(False),
+        # which would also restore self._prev_tool onto the canvas even
+        # when the pipe tool was never the active one) — same reasoning
+        # the Layer Profile line above already follows for self._map_tool.
+        if self.canvas.mapTool() is self._nwk_map_tool:
+            self.canvas.unsetMapTool(self._nwk_map_tool)
+        self.btn_nwk_click.setChecked(False)
+        self._clear_nwk_chain(refresh=False)
         # Any open Cross-Section popup (XSectionDialog) owns its own map
         # rubber band/hover dot, cleaned up only in its own closeEvent — so
         # close them all on a tab switch rather than leaving one orphaned
@@ -1093,6 +1154,8 @@ class NormalProfileDock(QDockWidget):
             self._cursor_lines = []
             self._cc_hlines    = []
             self._xsec_hline   = None
+            self._nwk_manhole_artists = []
+            self._nwk_pipe_artists    = []
             self._reset_axes()
             self.canvas_plot.draw()
         if self.btn_save_png is not None:
@@ -1101,6 +1164,25 @@ class NormalProfileDock(QDockWidget):
             combo.blockSignals(True)
             combo.clear()
             combo.blockSignals(False)
+
+        # ---- tab-specific widget visibility -------------------------------
+        # 'Draw Line'/'From layer'/map-line-style controls only make sense
+        # for the Layer Profile tab; Network Profile has its own pipe/node
+        # layer pickers and 'Click Pipes' tool instead. 'Clear'/'Refresh'/
+        # 'Chart' and the Sampling Interval field stay shared by both.
+        self._line_controls_widget.setVisible(not is_network)
+        self._nwk_controls_widget.setVisible(is_network)
+        self.btn_draw.setVisible(not is_network)
+        self.btn_nwk_click.setVisible(is_network)
+        self.btn_nwk_undo.setVisible(is_network)
+        self.btn_nwk_clear.setVisible(is_network)
+        self.btn_clear.setVisible(not is_network)
+        for w in self._map_line_style_widgets:
+            w.setVisible(not is_network)
+        if hasattr(self, '_nwk_label_row'):
+            self._nwk_label_row.setVisible(is_network)
+        if hasattr(self, '_nwk_ghost_row'):
+            self._nwk_ghost_row.setVisible(is_network)
 
     # ------------------------------------------------------------------ UI build
 
@@ -1174,6 +1256,8 @@ class NormalProfileDock(QDockWidget):
         pt_sc.setWidget(pt_inner)
         pt_outer_l.addWidget(pt_sc)
         tabs.addTab(profile_tab, QIcon(QPixmap(_raster_type_pix(12))), 'Layer Profile')
+
+        tabs.addTab(self._build_1d_profile_tab(), 'Network Profile')
 
         # ---- X-Section tab removed — hidden stubs keep internal references valid
         self.xsec_cb       = QCheckBox()   # always unchecked; xsec never activates
@@ -1333,6 +1417,8 @@ class NormalProfileDock(QDockWidget):
         self.btn_clear.setStyleSheet(_style.SECONDARY_BUTTON_STYLE)
         self.btn_clear.clicked.connect(self._clear_line)
 
+        nwk_btns = self._build_nwk_action_buttons()
+
         self.btn_run = QPushButton('Refresh')
         self.btn_run.setToolTip(
             'Refresh Profile — re-extracts the profile from the current layers.\n'
@@ -1349,8 +1435,9 @@ class NormalProfileDock(QDockWidget):
         # FlowLayout — wraps onto a second line if the dock is narrowed,
         # keeping every button reachable without shrinking or clipping.
         action_row = FlowLayout(h_spacing=4, v_spacing=4)
-        for btn in (self.btn_draw, self.btn_run, self.btn_open_chart,
-                    self.btn_clear):
+        for btn in (self.btn_draw, nwk_btns[0], nwk_btns[1],
+                    self.btn_run, self.btn_open_chart,
+                    self.btn_clear, nwk_btns[2]):
             action_row.addWidget(btn)
         outer.addLayout(action_row)
         self.btn_save_png = None  # created in _setup_chart_dock
@@ -1386,6 +1473,12 @@ class NormalProfileDock(QDockWidget):
         _lcw.addLayout(ll)
         _lcw.addWidget(self.lbl_line)
         outer.addWidget(self._line_controls_widget)
+
+        # ---- Network Profile status (outside scroll) — hidden until that
+        # tab is active (see _on_tab_changed) ------------------------------
+        self._nwk_controls_widget = self._build_nwk_status_widget()
+        outer.addWidget(self._nwk_controls_widget)
+        self._nwk_controls_widget.setVisible(False)
 
         # ---- Map line style + Sampling Interval, one row. Map line style
         # only affects the Profile tab's drawn/selected line; Sampling
@@ -1722,6 +1815,9 @@ class NormalProfileDock(QDockWidget):
             _sk_bar2.addStretch()
             plot_outer.addLayout(_sk_bar2)
 
+            plot_outer.addWidget(self._build_nwk_label_toggle_row())
+            plot_outer.addWidget(self._build_nwk_ghost_row())
+
             plot_outer.addWidget(self.canvas_plot, stretch=1)
         else:
             plot_outer.addWidget(QLabel(
@@ -1975,10 +2071,1582 @@ class NormalProfileDock(QDockWidget):
             self._check_levels.pop(row)
             self._refresh_plot()
 
+    # ------------------------------------------------------------------ Network Profile — UI build
+
+    def _build_1d_profile_tab(self):
+        tab = QWidget()
+        outer_l = QVBoxLayout(tab)
+        outer_l.setContentsMargins(0, 0, 0, 0)
+        sc = QScrollArea(); sc.setWidgetResizable(True)
+        sc.setFrameShape(_NO_FRAME)
+        inner = QWidget()
+        l = QVBoxLayout(inner)
+        l.setContentsMargins(4, 6, 4, 4); l.setSpacing(4)
+
+        def _row(label, combo_attr_holder, filt=None, default_name=None):
+            """default_name: a field name to auto-select when it exists on
+            whatever layer is chosen (case-insensitive) — e.g. a common
+            network-data convention like 'us_invert' or 'chambroof' — so a
+            flood modeller using standard field names doesn't have to map
+            every field by hand each time. Re-applied every time the layer
+            combo changes, not just once."""
+            row = QHBoxLayout(); row.setSpacing(4)
+            row.addWidget(QLabel(label))
+            fc = QgsFieldComboBox()
+            if filt is not None:
+                try: fc.setFilters(filt)
+                except Exception: pass
+
+            def _apply_layer(lyr):
+                fc.setLayer(lyr)
+                if default_name and lyr is not None:
+                    for f in lyr.fields():
+                        if f.name().lower() == default_name.lower():
+                            fc.setField(f.name())
+                            break
+
+            _apply_layer(combo_attr_holder.currentLayer())
+            combo_attr_holder.layerChanged.connect(_apply_layer)
+            fc.fieldChanged.connect(lambda _: self._trigger_1d_update())
+            fc.wheelEvent = lambda e: e.ignore()
+            row.addWidget(fc, 1)
+            l.addLayout(row)
+            return fc
+
+        # ---- Pipe layer ---------------------------------------------------
+        l.addWidget(_section_label('Pipe Layer', _vector_type_pix(12)))
+        pr = QHBoxLayout(); pr.setSpacing(4)
+        pr.addWidget(QLabel('Layer:'))
+        self._nwk_pipe_combo = QgsMapLayerComboBox()
+        self._nwk_pipe_combo.setFilters(_LINE_FILTER)
+        self._nwk_pipe_combo.setAllowEmptyLayer(True)
+        self._nwk_pipe_combo.setCurrentIndex(0)
+        self._nwk_pipe_combo.wheelEvent = lambda e: e.ignore()
+        self._nwk_pipe_combo.layerChanged.connect(
+            lambda lyr: self._nwk_map_tool.set_layer(lyr)
+        )
+        self._nwk_pipe_combo.layerChanged.connect(self._rewire_flow_arrow_watch)
+        pr.addWidget(self._nwk_pipe_combo, 1)
+        l.addLayout(pr)
+
+        self._nwk_pipe_id_field   = _row('Pipe ID field (optional):', self._nwk_pipe_combo,
+                                          default_name='asset_id')
+        self._nwk_us_node_field   = _row('Upstream Node ID field:', self._nwk_pipe_combo,
+                                          default_name='us_node_id')
+        self._nwk_ds_node_field   = _row('Downstream Node ID field:', self._nwk_pipe_combo,
+                                          default_name='ds_node_id')
+        self._nwk_us_invert_field = _row('Upstream Invert field:', self._nwk_pipe_combo,
+                                          _NUMERIC_FILTER, default_name='us_invert')
+        self._nwk_ds_invert_field = _row('Downstream Invert field:', self._nwk_pipe_combo,
+                                          _NUMERIC_FILTER, default_name='ds_invert')
+        self._nwk_diameter_field  = _row('Pipe Diameter field (mm, optional):', self._nwk_pipe_combo,
+                                          _NUMERIC_FILTER, default_name='condwidth')
+
+        l.addSpacing(6)
+        # ---- Manhole / node layer ------------------------------------------
+        l.addWidget(_section_label('Manhole / Node Layer', _vector_type_pix(12)))
+        nr = QHBoxLayout(); nr.setSpacing(4)
+        nr.addWidget(QLabel('Layer:'))
+        self._nwk_node_combo = QgsMapLayerComboBox()
+        self._nwk_node_combo.setFilters(_POINT_FILTER)
+        self._nwk_node_combo.setAllowEmptyLayer(True)
+        self._nwk_node_combo.setCurrentIndex(0)
+        self._nwk_node_combo.wheelEvent = lambda e: e.ignore()
+        self._nwk_node_combo.layerChanged.connect(self._rewire_flow_arrow_watch)
+        nr.addWidget(self._nwk_node_combo, 1)
+        l.addLayout(nr)
+
+        self._nwk_manhole_id_field  = _row('Manhole ID field:', self._nwk_node_combo,
+                                            default_name='node_id')
+        self._nwk_cover_field       = _row('Cover Level field:', self._nwk_node_combo,
+                                            _NUMERIC_FILTER, default_name='chambroof')
+        self._nwk_node_invert_field = _row('Invert Level field (optional):', self._nwk_node_combo,
+                                            _NUMERIC_FILTER, default_name='chambfloor')
+
+        l.addSpacing(8)
+        # ---- Flow direction arrows ------------------------------------------
+        self._nwk_flow_direction_cb = QCheckBox('Flow Direction')
+        self._nwk_flow_direction_cb.setToolTip(
+            'Shows a rotated arrow at each pipe\'s midpoint, pointing from its\n'
+            'Upstream to Downstream node — only while this is ticked. A pipe is\n'
+            'skipped if its US/DS node ID is blank, not found, or doesn\'t sit at\n'
+            'one of the pipe\'s own two ends.'
+        )
+        self._nwk_flow_direction_cb.stateChanged.connect(self._rebuild_flow_arrows)
+        l.addWidget(self._nwk_flow_direction_cb)
+
+        l.addSpacing(8)
+        # ---- Ground overlay (own row lists — see class docstring above) ---
+        l.addWidget(_section_label('Ground Profile Overlay (optional)'))
+        l.addWidget(_section_label('Raster Layers', _raster_type_pix(12)))
+        self._nwk_raster_layout = QVBoxLayout(); self._nwk_raster_layout.setSpacing(3)
+        add_nr = QPushButton('+ Add Raster Layer')
+        add_nr.setStyleSheet('color:#2196F3;font-size:11px;border:none;padding:2px;')
+        add_nr.clicked.connect(self._add_nwk_raster_row)
+        self._nwk_raster_layout.addWidget(add_nr)
+        l.addLayout(self._nwk_raster_layout)
+
+        l.addSpacing(4)
+        l.addWidget(_section_label('Vector Layers', _vector_type_pix(12)))
+        self._nwk_vector_layout = QVBoxLayout(); self._nwk_vector_layout.setSpacing(4)
+        add_nv = QPushButton('+ Add Vector Layer')
+        add_nv.setStyleSheet('color:#43A047;font-size:11px;border:none;padding:2px;')
+        add_nv.clicked.connect(self._add_nwk_vector_row)
+        self._nwk_vector_layout.addWidget(add_nv)
+        l.addLayout(self._nwk_vector_layout)
+
+        l.addStretch()
+        sc.setWidget(inner)
+        outer_l.addWidget(sc)
+        return tab
+
+    def _build_nwk_action_buttons(self):
+        """'Click Pipes' / 'Undo' / 'Clear' buttons — returned as a bare
+        list so the caller can drop them straight into the shared action
+        row alongside 'Refresh' / 'Chart' (see _build_ui), instead of owning
+        their own separate row."""
+        self.btn_nwk_click = QPushButton('Click Pipes')
+        self.btn_nwk_click.setCheckable(True)
+        self.btn_nwk_click.setStyleSheet(_style.SECONDARY_BUTTON_STYLE)
+        self.btn_nwk_click.setToolTip(
+            'Click a pipe on the map to start, then click more pipes to extend\n'
+            'the chain — either upstream or downstream, as long as each one\n'
+            'connects (matching node IDs) to whichever end you\'re building from.\n'
+            'Ctrl+click any pipe to auto-trace everything downstream of it in one go.\n'
+            'Right-click or double-click to finish.'
+        )
+        self.btn_nwk_click.clicked.connect(self._toggle_nwk_pipe_tool)
+        self.btn_nwk_undo = QPushButton('Undo')
+        self.btn_nwk_undo.setStyleSheet(_style.SECONDARY_BUTTON_STYLE)
+        self.btn_nwk_undo.setToolTip('Undo the last clicked pipe')
+        self.btn_nwk_undo.clicked.connect(self._undo_last_pipe)
+        self.btn_nwk_clear = QPushButton('Clear')
+        self.btn_nwk_clear.setFixedWidth(50)
+        self.btn_nwk_clear.setStyleSheet(_style.SECONDARY_BUTTON_STYLE)
+        self.btn_nwk_clear.clicked.connect(lambda: self._clear_nwk_chain(refresh=True))
+        return [self.btn_nwk_click, self.btn_nwk_undo, self.btn_nwk_clear]
+
+    def _build_nwk_status_widget(self):
+        """Just the status label — kept in its own tab-specific toggled
+        widget (unlike the buttons, which now live in the shared action
+        row). Per-label-category show/hide toggles (Slope, Diameter, DTI,
+        ID) live in the chart window instead, under the plot — see
+        _build_nwk_label_toggle_row()."""
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
+        self.lbl_nwk_status = QLabel('Pipe chain: none selected')
+        self.lbl_nwk_status.setWordWrap(True)
+        self.lbl_nwk_status.setStyleSheet('color:gray;font-style:italic;font-size:11px;')
+        v.addWidget(self.lbl_nwk_status)
+        return w
+
+    def _build_nwk_label_toggle_row(self):
+        """Row of per-label-category checkboxes (Slope, Diameter — pipe;
+        DTI, ID — manhole/node) shown under the chart, only while the
+        Network Profile tab is active (see _on_tab_changed). Kept as one
+        row of checkboxes rather than a single blanket on/off so a flood
+        modeller can drop just the labels that clutter a particular chain
+        (e.g. turn off Diameter but keep Slope) — room to add more
+        categories here later without redesigning anything."""
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        lbl = QLabel('Labels:')
+        lbl.setStyleSheet('font-size:10px; color:#546E7A;')
+        row.addWidget(lbl)
+
+        specs = [
+            ('slope',    'Slope',    '_nwk_show_slope'),
+            ('diameter', 'Diameter', '_nwk_show_diameter'),
+            ('dti',      'DTI',      '_nwk_show_dti'),
+            ('id',       'ID',       '_nwk_show_id'),
+        ]
+        self._nwk_label_checks = {}
+        for key, text, attr in specs:
+            cb = QCheckBox(text)
+            cb.setChecked(getattr(self, attr))
+            cb.setStyleSheet('font-size:10px;')
+            cb.toggled.connect(lambda checked, a=attr: self._toggle_nwk_label_flag(a, checked))
+            row.addWidget(cb)
+            self._nwk_label_checks[key] = cb
+        row.addStretch()
+
+        self._nwk_label_row = QWidget()
+        self._nwk_label_row.setLayout(row)
+        self._nwk_label_row.setVisible(False)   # shown only on the Network Profile tab
+        return self._nwk_label_row
+
+    def _toggle_nwk_label_flag(self, attr, checked):
+        setattr(self, attr, bool(checked))
+        self._refresh_1d_plot()
+
+    def _build_nwk_ghost_row(self):
+        """Explanatory text + a depth stepper — shown under the chart, only
+        while the Network Profile tab is active. There's no on/off toggle
+        here any more: any manhole ALONG the chain that has another pipe
+        joining it from a different direction is hatched red on the chart
+        itself (see _draw_manhole_symbols); clicking that hatch shows that
+        one manhole's ghost (purple-hatched once selected), clicking it
+        again hides it, and clicking a different hatched manhole swaps to
+        that one — never more than one ghost shown at once, per the
+        explicit request that showing all of them together looked
+        cluttered. The depth is a plain QSpinBox (its own built-in +/-
+        arrows) rather than anything map-click-driven, per the explicit
+        request that increasing it should be a button, not another click
+        on the map."""
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        lbl = QLabel('Ghost Profile: click a red-hatched manhole above to show/hide it —')
+        lbl.setStyleSheet('font-size:10px; color:#546E7A;')
+        row.addWidget(lbl)
+
+        row.addWidget(QLabel('pipes upstream:'))
+        self.spin_nwk_ghost_depth = QSpinBox()
+        self.spin_nwk_ghost_depth.setRange(1, 20)
+        self.spin_nwk_ghost_depth.setValue(self._nwk_ghost_depth)
+        self.spin_nwk_ghost_depth.setFixedWidth(50)
+        self.spin_nwk_ghost_depth.setToolTip(
+            'How many pipes upstream to trace the selected branch — also capped '
+            "so it never exceeds this profile's own total length."
+        )
+        self.spin_nwk_ghost_depth.valueChanged.connect(self._on_nwk_ghost_depth_changed)
+        row.addWidget(self.spin_nwk_ghost_depth)
+
+        row.addWidget(QLabel('branch:'))
+        self.spin_nwk_ghost_branch = QSpinBox()
+        self.spin_nwk_ghost_branch.setRange(1, 1)
+        self.spin_nwk_ghost_branch.setValue(1)
+        self.spin_nwk_ghost_branch.setFixedWidth(45)
+        self.spin_nwk_ghost_branch.setEnabled(False)
+        self.spin_nwk_ghost_branch.setToolTip(
+            "A junction can have more than one other pipe joining it — only one "
+            "is ever shown; step through them here one at a time."
+        )
+        self.spin_nwk_ghost_branch.valueChanged.connect(self._on_nwk_ghost_branch_changed)
+        row.addWidget(self.spin_nwk_ghost_branch)
+        self.lbl_nwk_ghost_branch_count = QLabel('')
+        self.lbl_nwk_ghost_branch_count.setStyleSheet('font-size:10px; color:#546E7A;')
+        row.addWidget(self.lbl_nwk_ghost_branch_count)
+        row.addStretch()
+
+        self._nwk_ghost_row = QWidget()
+        self._nwk_ghost_row.setLayout(row)
+        self._nwk_ghost_row.setVisible(False)   # shown only on the Network Profile tab
+        return self._nwk_ghost_row
+
+    def _on_nwk_ghost_depth_changed(self, value):
+        self._nwk_ghost_depth = value
+        if self._nwk_selected_ghost_manhole is not None:
+            self._refresh_1d_plot()
+
+    def _on_nwk_ghost_branch_changed(self, value):
+        self._nwk_ghost_branch_index = value - 1
+        if self._nwk_selected_ghost_manhole is not None:
+            self._refresh_1d_plot()
+
+    def _sync_ghost_branch_spinner(self, branch_count):
+        """Keep the 'branch' stepper's range/enabled-state matching how
+        many candidate branches the currently-selected manhole actually
+        has — called from _draw_1d_decorations every redraw, since that
+        count can only be known after tracing candidates for the selected
+        node. Disabled (greyed, range locked to 1) when there's only one,
+        or none selected at all, so it doesn't invite clicking a stepper
+        that has nothing to step through."""
+        if not hasattr(self, 'spin_nwk_ghost_branch'):
+            return
+        self.spin_nwk_ghost_branch.blockSignals(True)
+        if branch_count <= 1:
+            self.spin_nwk_ghost_branch.setRange(1, 1)
+            self.spin_nwk_ghost_branch.setValue(1)
+            self.spin_nwk_ghost_branch.setEnabled(False)
+            self.lbl_nwk_ghost_branch_count.setText('')
+        else:
+            self.spin_nwk_ghost_branch.setRange(1, branch_count)
+            self.spin_nwk_ghost_branch.setValue(self._nwk_ghost_branch_index + 1)
+            self.spin_nwk_ghost_branch.setEnabled(True)
+            self.lbl_nwk_ghost_branch_count.setText(f'of {branch_count}')
+        self.spin_nwk_ghost_branch.blockSignals(False)
+
+    def _try_select_ghost_manhole(self, xdata):
+        """A left-click on the Network Profile tab's chart, close enough to
+        one of the hatched 'has an intersecting pipe' manhole chainages,
+        selects that manhole's ghost profile — deselecting any other one
+        that was showing. Clicking the SAME one again clears it. Returns
+        True if the click was close enough to a candidate to count as a
+        selection at all, so the caller doesn't fall through to treating
+        it as anything else (there's nothing else a plain click on this
+        tab currently does, but this keeps the intent explicit)."""
+        if not self._nwk_ghost_candidates or not self._nwk_chain or xdata is None:
+            return False
+        total_len = self._nwk_chain[-1]['ch_end']
+        tol = max(1.0, total_len * 0.015)
+        best, best_d = None, tol
+        for node_id, ch in self._nwk_ghost_candidates:
+            d = abs(ch - xdata)
+            if d <= best_d:
+                best_d, best = d, (node_id, ch)
+        if best is None:
+            return False
+        if (self._nwk_selected_ghost_manhole is not None
+                and self._nwk_selected_ghost_manhole[1] == best[1]):
+            self._set_selected_ghost_manhole(None)
+        else:
+            self._set_selected_ghost_manhole(best)
+        self._refresh_1d_plot()
+        return True
+
+    def _set_selected_ghost_manhole(self, value):
+        """Single setter for self._nwk_selected_ghost_manhole — used
+        everywhere it changes (a click, an add/undo/clear invalidating it,
+        the chain changing under it) so the map-canvas highlight always
+        stays in sync with the chart selection without needing a separate
+        call at each of those sites. Also resets which branch is shown at
+        a fork, since 'branch 2' at the previous manhole means nothing at
+        a newly-selected one."""
+        self._nwk_selected_ghost_manhole = value
+        self._nwk_ghost_branch_index = 0
+        self._update_ghost_manhole_map_band()
+        if value is None:
+            self._clear_ghost_pipe_map_band()
+
+    def _update_ghost_manhole_map_band(self):
+        """Highlight the currently-selected ghost manhole on the QGIS map
+        canvas with a square marker in the same purple used for its
+        hatched highlight on the chart — removed entirely once nothing is
+        selected."""
+        if self._nwk_ghost_map_band is not None:
+            try:
+                self.canvas.scene().removeItem(self._nwk_ghost_map_band)
+            except Exception:
+                pass
+            self._nwk_ghost_map_band = None
+        if self._nwk_selected_ghost_manhole is None:
+            return
+        node_id, _ch = self._nwk_selected_ghost_manhole
+        pt = self._nwk_lookup_node_point(node_id)
+        if pt is None:
+            return
+        band = QgsRubberBand(self.canvas, _POINT_GEOM)
+        band.setIcon(_ICON_BOX)
+        band.setIconSize(22)
+        band.setWidth(3)
+        band.setColor(QColor(126, 87, 194, 230))  # #7E57C2 — matches the chart's selected-manhole hatch
+        band.addPoint(pt)
+        self._nwk_ghost_map_band = band
+
+    def _clear_ghost_pipe_map_band(self):
+        if self._nwk_ghost_pipe_band is not None:
+            try:
+                self.canvas.scene().removeItem(self._nwk_ghost_pipe_band)
+            except Exception:
+                pass
+            self._nwk_ghost_pipe_band = None
+
+    def _update_ghost_pipe_map_band(self, ghost_branches):
+        """Highlight the pipe(s) making up the currently-DISPLAYED ghost
+        branch on the map canvas, in cyan — distinct from the main chain's
+        yellow — so it's obvious at a glance which pipe the chart's ghost
+        actually corresponds to. Called every redraw with whichever ONE
+        branch _draw_1d_decorations picked (via the 'branch' stepper), so
+        when a junction has several candidates, cycling the stepper moves
+        this highlight to match — never highlights a pipe other than the
+        one actually shown on the chart right now."""
+        self._clear_ghost_pipe_map_band()
+        if not ghost_branches:
+            return
+        band = QgsRubberBand(self.canvas, _LINE_GEOM)
+        band.setColor(QColor(0, 229, 255, 230))   # cyan — distinct from the main chain's yellow
+        band.setWidth(4)
+        added_any = False
+        for br in ghost_branches:
+            for e in br['entries']:
+                pts = e.get('points')
+                if pts and len(pts) >= 2:
+                    band.addGeometry(QgsGeometry.fromPolylineXY(pts), None)
+                    added_any = True
+        if added_any:
+            self._nwk_ghost_pipe_band = band
+        else:
+            try:
+                self.canvas.scene().removeItem(band)
+            except Exception:
+                pass
+
+    def _toggle_nwk_pipe_tool(self, checked):
+        if checked:
+            pipe_lyr = self._nwk_pipe_combo.currentLayer()
+            if pipe_lyr is None:
+                QMessageBox.warning(self, 'Advanced Profile Tool', 'Select a pipe layer first.')
+                self.btn_nwk_click.setChecked(False)
+                return
+            self._nwk_map_tool.set_layer(pipe_lyr)
+            self._prev_tool = self.canvas.mapTool()
+            self.canvas.setMapTool(self._nwk_map_tool)
+            self.lbl_nwk_status.setText(
+                'Click a pipe to start (Ctrl+click to auto-trace downstream)…'
+                if not self._nwk_chain
+                else 'Click the next upstream or downstream pipe, or right-click to finish.'
+            )
+            self.lbl_nwk_status.setStyleSheet('color:#FB8C00;font-style:italic;font-size:11px;')
+        else:
+            if self.canvas.mapTool() is self._nwk_map_tool:
+                self.canvas.unsetMapTool(self._nwk_map_tool)
+            if self._prev_tool:
+                self.canvas.setMapTool(self._prev_tool)
+
+    def _on_nwk_chain_finished(self):
+        self.btn_nwk_click.setChecked(False)
+        self._toggle_nwk_pipe_tool(False)
+        if self._nwk_chain:
+            n, total = len(self._nwk_chain), self._nwk_chain[-1]['ch_end']
+            self.lbl_nwk_status.setText(f'Chain finished — {n} pipe(s), {total:.1f} m.')
+            self.lbl_nwk_status.setStyleSheet('color:#1565C0;font-style:italic;font-size:11px;')
+
+    # ---- node lookups (attribute-driven — see class docstring) ----------
+
+    def _nwk_lookup_node_point(self, node_id):
+        node_lyr = self._nwk_node_combo.currentLayer()
+        id_field = self._nwk_manhole_id_field.currentField()
+        if node_lyr is None or not id_field or node_id is None:
+            return None
+        node_id_s = str(node_id).strip()
+        for feat in node_lyr.getFeatures():
+            v = feat[id_field]
+            if v is not None and str(v).strip() == node_id_s:
+                geom = feat.geometry()
+                if geom and not geom.isEmpty():
+                    return QgsPointXY(geom.asPoint())
+        return None
+
+    def _nwk_node_info(self, node_id):
+        node_lyr = self._nwk_node_combo.currentLayer()
+        id_field = self._nwk_manhole_id_field.currentField()
+        if node_lyr is None or not id_field or node_id is None:
+            return {}
+        node_id_s     = str(node_id).strip()
+        cover_field   = self._nwk_cover_field.currentField()
+        invert_field  = self._nwk_node_invert_field.currentField()
+        for feat in node_lyr.getFeatures():
+            v = feat[id_field]
+            if v is None or str(v).strip() != node_id_s:
+                continue
+            info = {}
+            if cover_field:
+                try: info['cover'] = float(feat[cover_field])
+                except (TypeError, ValueError): pass
+            if invert_field:
+                try: info['invert'] = float(feat[invert_field])
+                except (TypeError, ValueError): pass
+            return info
+        return {}
+
+    def _orient_pipe_points(self, pts, us_node, ds_node, prepend=False):
+        """Reorder a pipe's raw digitized vertices so they run US -> DS,
+        using the manhole layer's own point positions as the source of
+        truth (never geometry/elevation). Falls back to proximity to
+        whichever end of the current chain this pipe is actually
+        connecting to (the upstream start if prepending, the downstream
+        end if appending), then to the digitized order as-is, if node
+        lookup fails entirely (e.g. IDs don't match, or no node layer is
+        set yet)."""
+        def d(p, q):
+            return QgsGeometry.fromPointXY(QgsPointXY(p)).distance(
+                QgsGeometry.fromPointXY(QgsPointXY(q)))
+        us_pt = self._nwk_lookup_node_point(us_node)
+        if us_pt is not None:
+            return list(reversed(pts)) if d(pts[-1], us_pt) < d(pts[0], us_pt) else list(pts)
+        ds_pt = self._nwk_lookup_node_point(ds_node)
+        if ds_pt is not None:
+            return list(reversed(pts)) if d(pts[0], ds_pt) < d(pts[-1], ds_pt) else list(pts)
+        if self._nwk_chain:
+            anchor = self._nwk_chain[0]['points'][0] if prepend else self._nwk_chain[-1]['points'][-1]
+            return list(reversed(pts)) if d(pts[-1], anchor) < d(pts[0], anchor) else list(pts)
+        return list(pts)
+
+    def _redraw_nwk_band(self):
+        if self._nwk_perm_band:
+            try:
+                self.canvas.scene().removeItem(self._nwk_perm_band)
+            except Exception:
+                pass
+            self._nwk_perm_band = None
+        if not self._nwk_chain:
+            return
+        band = QgsRubberBand(self.canvas, _LINE_GEOM)
+        band.setColor(QColor(255, 235, 59, 230))  # yellow — the selected pipe chain
+        band.setWidth(4)
+        all_pts = []
+        for entry in self._nwk_chain:
+            all_pts.extend(entry['points'])
+        band.setToGeometry(QgsGeometry.fromPolylineXY(all_pts), None)
+        self._nwk_perm_band = band
+
+    def _try_add_pipe_feature(self, feat):
+        """Validate one pipe feature against the current field mappings
+        and the current chain, then add it — extending whichever end it
+        actually connects to. Its own US node matching the chain's current
+        DS end extends downstream (appended at the end, normal case); its
+        own DS node matching the chain's current US start extends
+        upstream (inserted at the start, and every existing entry's
+        chainage shifted along to make room, so chainage 0 always stays
+        at the new upstream-most point). Returns (True, label) on success,
+        (False, message) on failure — message is None for a silent no-op
+        (re-clicking the same feature), otherwise text for a status label.
+        Shared by the interactive single click and the Ctrl+click
+        downstream auto-trace, so both go through the exact same
+        validation/orientation/chainage logic."""
+        id_field  = self._nwk_pipe_id_field.currentField()
+        us_field  = self._nwk_us_node_field.currentField()
+        ds_field  = self._nwk_ds_node_field.currentField()
+        usi_field = self._nwk_us_invert_field.currentField()
+        dsi_field = self._nwk_ds_invert_field.currentField()
+        if not (us_field and ds_field and usi_field and dsi_field):
+            return False, 'Map the Upstream/Downstream Node ID and Invert fields first.'
+
+        if self._nwk_chain and self._nwk_chain[-1]['fid'] == feat.id():
+            return False, None  # same feature clicked twice in a row — ignore
+
+        def _num(v):
+            try: return float(v)
+            except (TypeError, ValueError): return None
+
+        us_node, ds_node = feat[us_field], feat[ds_field]
+        us_inv, ds_inv    = _num(feat[usi_field]), _num(feat[dsi_field])
+        label = (str(feat[id_field]) if id_field and feat[id_field] not in (None, '')
+                 else f'Pipe {feat.id()}')
+
+        dia_field  = self._nwk_diameter_field.currentField()
+        dia_mm     = _num(feat[dia_field]) if dia_field else None
+        diameter_m = (dia_mm / 1000.0) if dia_mm is not None else None
+
+        if us_inv is None or ds_inv is None:
+            return False, f"'{label}' is missing an invert value — skipped."
+
+        geom = feat.geometry()
+        if geom is None or geom.isEmpty():
+            return False, f"'{label}' has no geometry — skipped."
+        if geom.isMultipart():
+            geom = geom.mergeLines()
+        pts = geom.asPolyline()
+        if len(pts) < 2:
+            return False, f"'{label}' has invalid geometry — skipped."
+
+        prepend = False
+        if self._nwk_chain:
+            first, last = self._nwk_chain[0], self._nwk_chain[-1]
+            connects_ds = str(us_node).strip() == str(last['ds_node']).strip()
+            connects_us = str(ds_node).strip() == str(first['us_node']).strip()
+            if not connects_ds and not connects_us:
+                return False, (
+                    f"'{label}' doesn't connect to either end of the current chain "
+                    f"(upstream node '{first['us_node']}' or downstream node "
+                    f"'{last['ds_node']}') — click a connected pipe, or Clear to start over."
+                )
+            prepend = connects_us and not connects_ds
+
+        oriented = self._orient_pipe_points(pts, us_node, ds_node, prepend)
+        seg_geom = QgsGeometry.fromPolylineXY(oriented)
+        length   = seg_geom.length()
+
+        entry = {
+            'fid': feat.id(), 'label': label,
+            'us_node': us_node, 'ds_node': ds_node,
+            'us_invert': us_inv, 'ds_invert': ds_inv,
+            'diameter_m': diameter_m,
+            'points': oriented, 'length': length,
+        }
+
+        if prepend:
+            for e in self._nwk_chain:
+                e['ch_start'] += length
+                e['ch_end']   += length
+            entry['ch_start'], entry['ch_end'] = 0.0, length
+            self._nwk_chain.insert(0, entry)
+            self._nwk_insert_ends.append('start')
+        else:
+            ch_start = self._nwk_chain[-1]['ch_end'] if self._nwk_chain else 0.0
+            entry['ch_start'], entry['ch_end'] = ch_start, ch_start + length
+            self._nwk_chain.append(entry)
+            self._nwk_insert_ends.append('end')
+
+        # A prepend shifts every existing chainage, and any add can change
+        # which manholes have ghost candidates — a previously-selected
+        # ghost's chainage/validity can no longer be assumed, so drop the
+        # selection rather than risk showing a stale or wrong one. It's
+        # cheap to re-select from the chart after the profile updates.
+        self._set_selected_ghost_manhole(None)
+
+        return True, label
+
+    def _on_pipe_clicked(self, feat, click_pt, ctrl_held=False):
+        if self._active_tab != _TAB_NETWORK:
+            return
+        if feat is None:
+            self.lbl_nwk_status.setText('No pipe found near that click — try clicking closer to a pipe.')
+            self.lbl_nwk_status.setStyleSheet('color:#E53935;font-style:italic;font-size:11px;')
+            return
+
+        if ctrl_held:
+            self._trace_downstream_from(feat)
+            return
+
+        ok, msg = self._try_add_pipe_feature(feat)
+        if not ok:
+            if msg == 'Map the Upstream/Downstream Node ID and Invert fields first.':
+                QMessageBox.warning(self, 'Advanced Profile Tool', msg)
+                self.btn_nwk_click.setChecked(False)
+                self._toggle_nwk_pipe_tool(False)
+            elif msg:
+                self.lbl_nwk_status.setText(msg)
+                self.lbl_nwk_status.setStyleSheet('color:#E53935;font-style:italic;font-size:11px;')
+            return
+
+        self._redraw_nwk_band()
+        n, total = len(self._nwk_chain), self._nwk_chain[-1]['ch_end']
+        self.lbl_nwk_status.setText(
+            f'{n} pipe(s), {total:.1f} m — click the next upstream or downstream pipe '
+            f'(Ctrl+click a pipe to auto-trace downstream), or right-click to finish.'
+        )
+        self.lbl_nwk_status.setStyleSheet('color:#43A047;font-style:italic;font-size:11px;')
+        self._build_1d_profile()
+
+    def _trace_downstream_from(self, start_feat):
+        """Ctrl+click on a pipe: auto-trace every pipe downstream of it and
+        build the whole chain in one go — mirrors InfoWorks ICM's 'trace
+        downstream' — instead of clicking each pipe individually. Replaces
+        whatever chain currently exists (a fresh trace, not a continuation
+        of manual clicks). Stops at a dead end/outfall (no pipe's US node
+        matches), a fork (more than one candidate pipe shares that US
+        node — the first one found wins, deterministic but arbitrary,
+        since one long-section can't show a branching network), or if a
+        pipe already in the trace would repeat (a loop in the data)."""
+        us_field  = self._nwk_us_node_field.currentField()
+        ds_field  = self._nwk_ds_node_field.currentField()
+        usi_field = self._nwk_us_invert_field.currentField()
+        dsi_field = self._nwk_ds_invert_field.currentField()
+        if not (us_field and ds_field and usi_field and dsi_field):
+            QMessageBox.warning(self, 'Advanced Profile Tool',
+                'Map the Upstream/Downstream Node ID and Invert fields first.')
+            return
+        pipe_lyr = self._nwk_pipe_combo.currentLayer()
+        if pipe_lyr is None:
+            return
+
+        # US-node -> feature index, built once so each trace step is O(1)
+        # instead of scanning the whole layer again. First feature found
+        # for a given US node wins if there's a genuine fork in the data.
+        by_us_node = {}
+        for f in pipe_lyr.getFeatures():
+            v = f[us_field]
+            if v not in (None, ''):
+                by_us_node.setdefault(str(v).strip(), f)
+
+        self._clear_nwk_chain(refresh=False)
+
+        feat = start_feat
+        visited = set()
+        stop_reason = None
+        while feat is not None and feat.id() not in visited:
+            visited.add(feat.id())
+            ok, msg = self._try_add_pipe_feature(feat)
+            if not ok:
+                stop_reason = msg
+                break
+            ds_node = feat[ds_field]
+            feat = by_us_node.get(str(ds_node).strip()) if ds_node not in (None, '') else None
+
+        self._redraw_nwk_band()
+        if self._nwk_chain:
+            n, total = len(self._nwk_chain), self._nwk_chain[-1]['ch_end']
+            tail = f' Stopped: {stop_reason}' if stop_reason else ''
+            self.lbl_nwk_status.setText(f'Traced {n} pipe(s) downstream, {total:.1f} m.{tail}')
+            self.lbl_nwk_status.setStyleSheet('color:#1565C0;font-style:italic;font-size:11px;')
+            self._build_1d_profile()
+        else:
+            self.lbl_nwk_status.setText(stop_reason or 'Could not trace from that pipe.')
+            self.lbl_nwk_status.setStyleSheet('color:#E53935;font-style:italic;font-size:11px;')
+
+    def _undo_last_pipe(self):
+        """Remove whichever pipe was added most recently, regardless of
+        whether it was appended downstream or prepended upstream — the
+        _nwk_insert_ends stack (pushed by _try_add_pipe_feature) records
+        which end each click actually landed on, so Undo pops the right
+        one instead of always assuming the end of the list."""
+        if not self._nwk_chain:
+            return
+        where = self._nwk_insert_ends.pop() if self._nwk_insert_ends else 'end'
+        if where == 'start':
+            removed = self._nwk_chain.pop(0)
+            shift = removed['length']
+            for e in self._nwk_chain:
+                e['ch_start'] -= shift
+                e['ch_end']   -= shift
+        else:
+            self._nwk_chain.pop()
+        self._set_selected_ghost_manhole(None)  # chainages/candidates may have shifted
+        self._redraw_nwk_band()
+        if self._nwk_chain:
+            n, total = len(self._nwk_chain), self._nwk_chain[-1]['ch_end']
+            self.lbl_nwk_status.setText(
+                f'{n} pipe(s), {total:.1f} m — click the next upstream or downstream pipe, '
+                f'or right-click to finish.'
+            )
+            self.lbl_nwk_status.setStyleSheet('color:#43A047;font-style:italic;font-size:11px;')
+            self._build_1d_profile()
+        else:
+            self._clear_nwk_chain(refresh=True)
+
+    def _clear_nwk_chain(self, refresh=True):
+        self._nwk_chain       = []
+        self._nwk_insert_ends = []
+        self._nwk_ghost_candidates       = []
+        self._set_selected_ghost_manhole(None)
+        self._close_all_xs_dialogs()
+        self._ch_cursors        = []
+        self._ch_cursor_artists = []
+        self._clear_cursor_map_points()
+        if self._nwk_perm_band:
+            try:
+                self.canvas.scene().removeItem(self._nwk_perm_band)
+            except Exception:
+                pass
+            self._nwk_perm_band = None
+        if hasattr(self, 'lbl_nwk_status'):
+            self.lbl_nwk_status.setText('Pipe chain: none selected')
+            self.lbl_nwk_status.setStyleSheet('color:gray;font-style:italic;font-size:11px;')
+        if refresh and self._active_tab == _TAB_NETWORK:
+            self.profile_geom        = None
+            self._profile_chainages  = []
+            self._profile_data_store = {}
+            self._nwk_manhole_artists = []
+            if MATPLOTLIB_AVAILABLE:
+                self._reset_axes()
+                self.canvas_plot.draw()
+            if self.btn_save_png is not None:
+                self.btn_save_png.setEnabled(False)
+
+    # ---- ground-overlay row glue (reuses the shared _add_raster_row /
+    # _add_vector_row builders — see their own docstrings) ----------------
+
+    def _add_nwk_raster_row(self):
+        self._add_raster_row(self._nwk_raster_rows, self._nwk_raster_layout,
+                              on_data_change=self._trigger_1d_update,
+                              on_style_change=self._refresh_1d_plot)
+
+    def _add_nwk_vector_row(self):
+        self._add_vector_row(self._nwk_vector_rows, self._nwk_vector_layout,
+                              on_data_change=self._trigger_1d_update,
+                              on_style_change=self._refresh_1d_plot,
+                              on_field_changed=self._on_nwk_zfield_changed,
+                              refresh_previews=self._refresh_1d_col_previews)
+
+    def _on_nwk_zfield_changed(self):
+        self._refresh_1d_col_previews()
+        self._trigger_1d_update()
+
+    def _refresh_1d_col_previews(self):
+        raster_entries, vector_entries, _ = self._collect_entries(
+            self._nwk_raster_rows, self._nwk_vector_rows
+        )
+        col_names = ['Pipe Invert (m)']
+        if any(e.get('diameter_m') for e in self._nwk_chain):
+            col_names.append('Pipe Sill (Top) (m)')
+        col_names += [col for _, col in raster_entries] + [col for _, _, col in vector_entries]
+        self._update_win_col_combos(col_names)
+
+    def _trigger_1d_update(self):
+        self._rebuild_flow_arrows()
+        if self._active_tab == _TAB_NETWORK and self._nwk_chain:
+            self._build_1d_profile()
+
+    _NWK_INVERT_META = {
+        'color': QColor('#5D4037'), 'visible': True,
+        'linestyle': '-', 'linewidth': 2.2, 'alpha': 1.0,
+    }
+    _NWK_SOFFIT_META = {
+        'color': QColor('#A1887F'), 'visible': True,
+        'linestyle': '--', 'linewidth': 1.6, 'alpha': 1.0,
+    }
+
+    def _refresh_1d_plot(self):
+        """Restyle only (colour/linestyle/width/opacity/visibility) without
+        re-running ground extraction or re-tracing the network — mirrors
+        _refresh_plot()'s role for the Layer Profile tab."""
+        if not self._profile_chainages or not MATPLOTLIB_AVAILABLE:
+            return
+        col_meta = {'Pipe Invert (m)': dict(self._NWK_INVERT_META)}
+        if 'Pipe Sill (Top) (m)' in self._profile_data_store:
+            col_meta['Pipe Sill (Top) (m)'] = dict(self._NWK_SOFFIT_META)
+        col_meta.update(self._collect_plot_meta(self._nwk_raster_rows, self._nwk_vector_rows))
+        self._plot(self._profile_chainages, self._profile_data_store, col_meta)
+        self._draw_1d_decorations(getattr(self, '_nwk_manhole_info', []))
+
+    def _build_1d_profile(self, show_warnings=False):
+        if not MATPLOTLIB_AVAILABLE:
+            return
+        if not self._nwk_chain:
+            if show_warnings:
+                QMessageBox.warning(self, 'Advanced Profile Tool',
+                                     'Click pipes on the map to build a chain first.')
+            return
+
+        # Pipe invert (and, where a diameter is mapped, sill/top = invert +
+        # diameter) series, with a duplicated boundary point (tiny epsilon
+        # apart) at each interior junction so a genuine invert drop at a
+        # manhole renders as a sharp step rather than being smoothed away.
+        eps = 1e-4
+        pipe_ch, pipe_inv, pipe_soffit = [], [], []
+        for i, entry in enumerate(self._nwk_chain):
+            dia = entry.get('diameter_m')
+            pipe_ch.append(entry['ch_start'] + (eps if i > 0 else 0.0))
+            pipe_inv.append(entry['us_invert'])
+            pipe_soffit.append(entry['us_invert'] + dia if dia else None)
+            pipe_ch.append(entry['ch_end'])
+            pipe_inv.append(entry['ds_invert'])
+            pipe_soffit.append(entry['ds_invert'] + dia if dia else None)
+
+        # One manhole marker per unique node along the chain.
+        manholes = []
+        for i, entry in enumerate(self._nwk_chain):
+            if i == 0:
+                info = self._nwk_node_info(entry['us_node'])
+                manholes.append({
+                    'id': entry['us_node'], 'chainage': entry['ch_start'],
+                    'cover': info.get('cover'),
+                    'invert': info.get('invert', entry['us_invert']),
+                })
+            info = self._nwk_node_info(entry['ds_node'])
+            manholes.append({
+                'id': entry['ds_node'], 'chainage': entry['ch_end'],
+                'cover': info.get('cover'),
+                'invert': info.get('invert', entry['ds_invert']),
+            })
+
+        # Concatenate the whole chain into one geometry — from here on this
+        # behaves exactly like a drawn/selected Layer Profile line (hover
+        # cursor, CSV/SHP export, PNG save, and the '⌇'/'⊥ XS' chart tools
+        # all keep working unmodified, since all of those only ever read
+        # self.profile_geom/_profile_chainages/_profile_data_store).
+        all_pts = []
+        for entry in self._nwk_chain:
+            all_pts.extend(entry['points'])
+        self.profile_geom = QgsGeometry.fromPolylineXY(all_pts)
+
+        raster_entries, vector_entries, ground_meta = self._collect_entries(
+            self._nwk_raster_rows, self._nwk_vector_rows
+        )
+        ground_data, ground_ch = {}, []
+        if raster_entries or vector_entries:
+            ground_data, ground_ch = self._extract(
+                self.profile_geom, raster_entries, vector_entries,
+                self.interval_spin.value()
+            )
+
+        xs = sorted(set(round(c, 6) for c in pipe_ch) | set(round(c, 6) for c in ground_ch))
+        xs_arr = np.array(xs, dtype=float)
+
+        profile_data = {'Pipe Invert (m)': np.interp(xs_arr, pipe_ch, pipe_inv).tolist()}
+        col_meta = {'Pipe Invert (m)': dict(self._NWK_INVERT_META)}
+
+        if any(v is not None for v in pipe_soffit):
+            soffit_arr = np.array([v if v is not None else np.nan for v in pipe_soffit], dtype=float)
+            interped_soffit = np.interp(xs_arr, pipe_ch, soffit_arr)
+            profile_data['Pipe Sill (Top) (m)'] = [
+                None if np.isnan(v) else float(v) for v in interped_soffit
+            ]
+            col_meta['Pipe Sill (Top) (m)'] = dict(self._NWK_SOFFIT_META)
+
+        if ground_ch:
+            g_ch_arr = np.array(ground_ch, dtype=float)
+            for col, vals in ground_data.items():
+                v_arr = np.array([v if v is not None else np.nan for v in vals], dtype=float)
+                interped = np.interp(xs_arr, g_ch_arr, v_arr, left=np.nan, right=np.nan)
+                profile_data[col] = [None if np.isnan(v) else float(v) for v in interped]
+            col_meta.update(ground_meta)
+
+        self._nwk_manhole_info  = manholes
+        self._profile_chainages  = xs
+        self._profile_data_store = profile_data
+        self._plot(xs, profile_data, col_meta)
+        self._draw_1d_decorations(manholes)
+        if self.btn_save_png is not None:
+            self.btn_save_png.setEnabled(True)
+        self.lbl_status.setText(
+            f'Network Profile — {len(self._nwk_chain)} pipe(s), '
+            f'{self._nwk_chain[-1]["ch_end"]:.1f} m. Click "Save Plot" to export results.'
+        )
+
+    def _draw_1d_decorations(self, manholes):
+        """Everything drawn on top of the base _plot() output for the
+        Network Profile tab — manhole symbols (including the
+        ghost-candidate hatching), the pipe barrel, and the
+        currently-selected ghost profile (if any) — plus the one Y-range
+        fix-up they all need. Called after every _plot() call in Network
+        Profile mode (full rebuild or style-only refresh alike), since
+        _plot()'s own ax.clear() wipes all of this every time."""
+        by_ds_node = self._build_ghost_ds_index()
+        self._nwk_ghost_candidates = self._compute_ghost_candidates(by_ds_node)
+
+        ghost_branches_all = []
+        if self._nwk_selected_ghost_manhole is not None:
+            sel_id, sel_ch = self._nwk_selected_ghost_manhole
+            if any(ch == sel_ch for _nid, ch in self._nwk_ghost_candidates):
+                ghost_branches_all = self._compute_ghost_branches_for_node(sel_id, sel_ch, by_ds_node)
+            else:
+                self._set_selected_ghost_manhole(None)  # chain changed — no longer valid
+
+        self._sync_ghost_branch_spinner(len(ghost_branches_all))
+        # A junction can have more than one other pipe joining it (a real
+        # fork) — only the ONE picked by the 'branch' stepper is ever
+        # drawn, per the explicit request that a manhole with 3+ pipes
+        # should be stepped through rather than all shown at once.
+        ghost_branches = []
+        if ghost_branches_all:
+            idx = min(self._nwk_ghost_branch_index, len(ghost_branches_all) - 1)
+            ghost_branches = [ghost_branches_all[idx]]
+
+        ghost_manholes = [mh for br in ghost_branches for mh in br['manholes']]
+
+        # Y-range first — manholes with no cover/invert bar fall back to
+        # the axis's own vertical midpoint for their ID label, so that
+        # needs to already reflect the pipe soffit/cover/ghost extension.
+        self._extend_ylim_for_1d(manholes, ghost_branches)
+        # X-range too — _plot() sets xlim from only the main/ground
+        # chainage grid, which never includes a ghost's negative chainage
+        # (it's computed and drawn entirely afterwards, here). Without
+        # this, a ghost pipe further upstream than the current view got
+        # clipped at the axes edge while its text label — which
+        # matplotlib does NOT clip to the axes by default — kept
+        # rendering anyway, floating outside the plot box with no visible
+        # pipe under it.
+        self._extend_xlim_for_ghost(ghost_branches)
+        self._draw_manhole_symbols(manholes, ghost_manholes)
+        self._draw_pipe_barrel(ghost_branches)
+        self._update_ghost_pipe_map_band(ghost_branches)
+        self.canvas_plot.draw_idle()
+
+    def _extend_xlim_for_ghost(self, ghost_branches):
+        """Stretch the X range left to fit the currently-shown ghost branch
+        if it extends further upstream (more negative chainage) than the
+        main profile's own view — never shrinks it."""
+        if not ghost_branches:
+            return
+        chs = [e['ch_start'] for br in ghost_branches for e in br['entries']]
+        if not chs:
+            return
+        xmin, xmax = self.ax.get_xlim()
+        new_min = min(xmin, min(chs))
+        if new_min < xmin:
+            pad = max(1.0, (xmax - xmin) * 0.02)
+            self.ax.set_xlim(new_min - pad, xmax)
+
+    def _draw_pipe_barrel(self, ghost_branches=()):
+        """Shade the whole pipe body (invert to soffit) for every pipe that
+        has a mapped Diameter, so the long-section shows the actual pipe,
+        not just its invert — plus, for every pipe regardless of whether a
+        diameter was mapped, its slope as a percentage above the pipe, and
+        (only where a diameter is known) the diameter in mm inside the
+        pipe. Drawn per pipe segment directly from self._nwk_chain (not
+        through the shared xs/_plot() series pipeline) so each pipe's own
+        constant diameter/slope renders cleanly between its own two
+        endpoints, with a hard edge at every manhole.
+
+        Also draws every pipe entry of the currently-selected ghost
+        branch(es), if any, through the exact same per-segment logic —
+        see _draw_one_pipe_segment — so Slope/Diameter labels behave
+        identically for the main chain and a ghost (same checkboxes, same
+        gating), just styled to read as a ghost (red, transparent, no
+        hatch, dotted sill) rather than the main chain's blue/hatched/
+        dashed-sill styling."""
+        self._nwk_pipe_artists = []
+        if not MATPLOTLIB_AVAILABLE:
+            return
+        ax = self.ax
+        for entry in self._nwk_chain:
+            self._draw_one_pipe_segment(ax, entry, is_ghost=False)
+        for br in ghost_branches:
+            for entry in br['entries']:
+                self._draw_one_pipe_segment(ax, entry, is_ghost=True)
+
+    def _draw_one_pipe_segment(self, ax, entry, is_ghost):
+        """One pipe's worth of decoration: barrel shading (+ sill line and
+        invert line for a ghost — the main chain's own invert/sill are
+        real _plot() series already, so it only needs the fill/labels),
+        Diameter label, and Slope % label. Shared by the main chain and
+        any ghost branch so both get identical label behaviour, per the
+        explicit request that labels 'work for both real profile and
+        ghost profile'."""
+        ch0, ch1   = entry['ch_start'], entry['ch_end']
+        inv0, inv1 = entry['us_invert'], entry['ds_invert']
+        length     = entry.get('length') or (ch1 - ch0)
+        dia        = entry.get('diameter_m')
+        mid_ch     = (ch0 + ch1) / 2.0
+        label_color = '#B71C1C' if is_ghost else '#37474F'
+        label_alpha = 0.85 if is_ghost else 1.0
+
+        if is_ghost:
+            ln, = ax.plot([ch0, ch1], [inv0, inv1], color='#EF5350',
+                          linewidth=1.6, linestyle='--', alpha=0.8, zorder=1)
+            self._nwk_pipe_artists.append(ln)
+
+        if dia:
+            sof0, sof1 = inv0 + dia, inv1 + dia
+            if is_ghost:
+                fill = ax.fill_between([ch0, ch1], [inv0, inv1], [sof0, sof1],
+                                        facecolor='#F44336', edgecolor='none',
+                                        alpha=0.10, zorder=1)
+                sill_ln, = ax.plot([ch0, ch1], [sof0, sof1], color='#E57373',
+                                    linewidth=1.2, linestyle=':', alpha=0.85, zorder=1)
+                self._nwk_pipe_artists.append(sill_ln)
+            else:
+                # The real 'Pipe Sill (Top) (m)' series (see _build_1d_profile)
+                # already draws this line for the main chain.
+                fill = ax.fill_between([ch0, ch1], [inv0, inv1], [sof0, sof1],
+                                        facecolor='#BBDEFB', edgecolor='#42A5F5',
+                                        hatch='///', linewidth=0.4, alpha=0.55, zorder=2)
+            self._nwk_pipe_artists.append(fill)
+            mid_top = (sof0 + sof1) / 2.0
+
+            if self._nwk_show_diameter:
+                dia_txt = ax.text(
+                    mid_ch, (inv0 + inv1) / 2.0 + dia / 2.0, f'{dia * 1000:.0f}⌀',
+                    ha='center', va='center', fontsize=6.5, fontweight='bold',
+                    color=label_color if is_ghost else '#3E2723', alpha=label_alpha, zorder=5,
+                )
+                self._nwk_pipe_artists.append(dia_txt)
+        else:
+            mid_top = (inv0 + inv1) / 2.0
+
+        # Slope (%), above the pipe at its midpoint — shown for every
+        # pipe, diameter mapped or not, since it only needs invert/length.
+        if self._nwk_show_slope and length > 1e-6:
+            slope_pct = (inv0 - inv1) / length * 100.0
+            slope_txt = ax.annotate(
+                f'{slope_pct:.2f}%', xy=(mid_ch, mid_top), xytext=(0, 4),
+                textcoords='offset points', ha='center', va='bottom',
+                fontsize=6.5, color=label_color, alpha=label_alpha, zorder=5,
+            )
+            self._nwk_pipe_artists.append(slope_txt)
+
+    def _extend_ylim_for_1d(self, manholes, ghost_branches=()):
+        """Auto Y-scaling in _plot() only sees the data SERIES it's handed
+        (Pipe Invert, ground level) — manhole cover levels, the pipe
+        soffit (invert + diameter), and any ghost branches are all drawn
+        afterwards as decoration, so stretch Win 1's Y range to include
+        them if they'd otherwise be clipped off the top/bottom. Only
+        touches the range when Win 1 is in Auto mode — an explicit manual
+        Y range someone set is left alone."""
+        if not self._win_cfgs or not self._win_cfgs[0]['auto_cb'].isChecked():
+            return
+        vals = []
+        for entry in self._nwk_chain:
+            dia = entry.get('diameter_m')
+            if dia:
+                vals.append(entry['us_invert'] + dia)
+                vals.append(entry['ds_invert'] + dia)
+        for mh in manholes:
+            if mh.get('cover') is not None:
+                vals.append(mh['cover'])
+        for br in ghost_branches:
+            for e in br['entries']:
+                vals.append(e['us_invert'])
+                vals.append(e['ds_invert'])
+                if e.get('diameter_m'):
+                    vals.append(e['us_invert'] + e['diameter_m'])
+                    vals.append(e['ds_invert'] + e['diameter_m'])
+            for mh in br['manholes']:
+                if mh.get('cover') is not None:
+                    vals.append(mh['cover'])
+        if not vals:
+            return
+        ymin, ymax = self.ax.get_ylim()
+        top = max(ymax, max(vals))
+        bot = min(ymin, min(vals))
+        if (bot, top) != (ymin, ymax):
+            pad = max(0.3, (top - bot) * 0.05)
+            self.ax.set_ylim(bot - pad, top + pad)
+
+    def _build_ghost_ds_index(self):
+        """{ds_node_value(str) -> [feature, ...]} across the WHOLE pipe
+        layer — every pipe flowing into a given node, chain or not. Built
+        fresh on every decoration pass (chain sizes here are small enough
+        that this is cheap) so it never goes stale as the chain changes."""
+        us_field  = self._nwk_us_node_field.currentField()
+        ds_field  = self._nwk_ds_node_field.currentField()
+        usi_field = self._nwk_us_invert_field.currentField()
+        dsi_field = self._nwk_ds_invert_field.currentField()
+        if not (us_field and ds_field and usi_field and dsi_field):
+            return {}
+        pipe_lyr = self._nwk_pipe_combo.currentLayer()
+        if pipe_lyr is None:
+            return {}
+        by_ds_node = {}
+        for f in pipe_lyr.getFeatures():
+            v = f[ds_field]
+            if v not in (None, ''):
+                by_ds_node.setdefault(str(v).strip(), []).append(f)
+        return by_ds_node
+
+    def _compute_ghost_candidates(self, by_ds_node):
+        """Every manhole ALONG the current chain (its upstream-most start,
+        every intermediate junction, and its downstream-most end) that has
+        at least one OTHER pipe flowing into it — one not already part of
+        the chain, i.e. coming from a different direction. These are the
+        manholes _draw_manhole_symbols hatches red and that
+        _try_select_ghost_manhole will accept a click on.
+
+        Returns [(node_id, chainage), ...]."""
+        if not self._nwk_chain or not by_ds_node:
+            return []
+        chain_fids = {e['fid'] for e in self._nwk_chain}
+        junctions = [(self._nwk_chain[0]['us_node'], self._nwk_chain[0]['ch_start'])]
+        junctions += [(e['ds_node'], e['ch_end']) for e in self._nwk_chain]
+        return [
+            (node_id, ch) for node_id, ch in junctions
+            if any(f.id() not in chain_fids for f in by_ds_node.get(str(node_id).strip(), []))
+        ]
+
+    def _compute_ghost_branches_for_node(self, node_id, node_ch, by_ds_node):
+        """Trace every OTHER pipe joining node_id (i.e. not part of the
+        main chain) upstream, up to self._nwk_ghost_depth pipes each
+        (fewer if it hits a dead end or would repeat a pipe). A branch's
+        own traced length is also capped at the main chain's total length,
+        whichever is smaller, per the explicit design intent: a ghost is a
+        reference for what's joining at a junction, not a second full
+        profile.
+
+        Each traced pipe is returned as a full pipe-entry dict — same
+        shape as self._nwk_chain's own entries (ch_start/ch_end/us_invert/
+        ds_invert/diameter_m/length) — so it can be drawn through the
+        exact same _draw_one_pipe_segment() as the main chain, giving
+        identical Slope/Diameter label behaviour for a ghost, per the
+        explicit request that labels 'work for both real profile and
+        ghost profile'. Chainages run BACKWARDS from the junction's own
+        chainage (mirroring the branch going upstream, away from the
+        junction) — e.g. a branch joining at chainage 150 with a 40 m
+        first pipe has that pipe's far end at chainage 110. This
+        deliberately reuses the same X axis as the main chain rather than
+        a separate one, exactly as a flood modeller sketching this by hand
+        would lay it out for a quick 'does this line up' comparison at the
+        junction — it is expected to overlap the main chain's own
+        chainage range, that's the point of a ghost.
+
+        Also returns one manhole dict (same shape as the main chain's own,
+        via _nwk_node_info) per traced pipe's upstream node, so
+        _draw_manhole_symbols can mark them too (dotted, per the explicit
+        request) — the junction node itself is NOT included here since the
+        main chain already draws (and hatches) it.
+
+        Returns [{'entries': [...], 'manholes': [...], 'label': str}, ...]."""
+        usi_field = self._nwk_us_invert_field.currentField()
+        dsi_field = self._nwk_ds_invert_field.currentField()
+        us_field  = self._nwk_us_node_field.currentField()
+        id_field  = self._nwk_pipe_id_field.currentField()
+        dia_field = self._nwk_diameter_field.currentField()
+        if not (usi_field and dsi_field and us_field):
+            return []
+        chain_fids    = {e['fid'] for e in self._nwk_chain}
+        max_total_len = self._nwk_chain[-1]['ch_end'] if self._nwk_chain else 0.0
+
+        def _num(v):
+            try: return float(v)
+            except (TypeError, ValueError): return None
+
+        def _label_of(feat):
+            v = feat[id_field] if id_field else None
+            return str(v) if v not in (None, '') else f'Pipe {feat.id()}'
+
+        branches = []
+        for feat in by_ds_node.get(str(node_id).strip(), []):
+            if feat.id() in chain_fids:
+                continue  # this is the chain's own pipe into this node
+            entries, manholes = [], []
+            cur, visited, total_len, depth = feat, set(), 0.0, 0
+            while cur is not None and cur.id() not in visited and depth < self._nwk_ghost_depth:
+                us_inv, ds_inv = _num(cur[usi_field]), _num(cur[dsi_field])
+                geom = cur.geometry()
+                length = geom.length() if geom is not None and not geom.isEmpty() else None
+                if us_inv is None or ds_inv is None or not length:
+                    break
+                if total_len + length > max_total_len:
+                    break
+                dia_mm     = _num(cur[dia_field]) if dia_field else None
+                diameter_m = (dia_mm / 1000.0) if dia_mm is not None else None
+                ch_end_this   = node_ch - total_len
+                total_len    += length
+                ch_start_this = node_ch - total_len
+                pts = None
+                if geom is not None and not geom.isEmpty():
+                    pts_geom = geom.mergeLines() if geom.isMultipart() else geom
+                    pts = pts_geom.asPolyline()
+                entries.append({
+                    'ch_start': ch_start_this, 'ch_end': ch_end_this,
+                    'us_invert': us_inv, 'ds_invert': ds_inv,
+                    'diameter_m': diameter_m, 'length': length,
+                    'points': pts,
+                })
+                visited.add(cur.id())
+                us_of_cur = cur[us_field]
+                info = self._nwk_node_info(us_of_cur)
+                manholes.append({
+                    'id': us_of_cur, 'chainage': ch_start_this,
+                    'cover': info.get('cover'), 'invert': info.get('invert', us_inv),
+                    'diameter_m': diameter_m,
+                })
+                depth += 1
+                nxt = by_ds_node.get(str(us_of_cur).strip(), []) if us_of_cur not in (None, '') else []
+                cur = nxt[0] if nxt else None
+            if entries:
+                branches.append({'entries': entries, 'manholes': manholes, 'label': _label_of(feat)})
+        return branches
+
+    def _draw_manhole_symbols(self, manholes, ghost_manholes=()):
+        """Vertical marker at each manhole chainage, drawn on top of the
+        base _plot() output — an additive decoration step (same idea as
+        the existing cut/fill shading) so _plot() itself stays completely
+        generic and unaware of pipe networks.
+
+        Label layout: the Node/Manhole ID sits at the vertical MIDDLE of
+        the cover-to-invert bar, on one side of it; DTI (Depth To Invert
+        = Cover Level - Invert Level) sits at the same height on the other
+        side.
+
+        Any manhole with an OTHER pipe joining it (a ghost candidate — see
+        _compute_ghost_candidates, computed just before this in
+        _draw_1d_decorations) gets a full-height hatched vertical band
+        behind everything else at that chainage: red if it's just a
+        candidate, purple (matching the ghost line's own colour) if it's
+        the one currently selected — a visual cue AND the click target for
+        _try_select_ghost_manhole.
+
+        ghost_manholes (the currently-selected ghost branch's own internal
+        nodes, from _compute_ghost_branches_for_node) get the same ID/DTI
+        labels — same checkboxes, same gating, per the explicit request
+        that labels 'work for both real profile and ghost profile' — but
+        drawn dotted/muted rather than the main chain's solid grey bar, to
+        read clearly as a ghost."""
+        self._nwk_manhole_artists = []
+        if not manholes or not MATPLOTLIB_AVAILABLE:
+            return
+        ax = self.ax
+        ghost_chainages = {ch for _nid, ch in self._nwk_ghost_candidates}
+        selected_ch = (self._nwk_selected_ghost_manhole[1]
+                       if self._nwk_selected_ghost_manhole else None)
+        total_len = self._nwk_chain[-1]['ch_end'] if self._nwk_chain else 1.0
+        halfwidth = max(0.5, total_len * 0.006)
+
+        for mh in manholes:
+            ch      = mh['chainage']
+            cover   = mh.get('cover')
+            invert  = mh.get('invert')
+            has_bar = cover is not None and invert is not None and cover > invert
+
+            if ch in ghost_chainages:
+                is_selected = selected_ch is not None and ch == selected_ch
+                if has_bar:
+                    pad = max(0.3, (cover - invert) * 0.25)
+                    y0, y1 = invert - pad, cover + pad
+                else:
+                    ylo, yhi = ax.get_ylim()
+                    y0, y1 = ylo + (yhi - ylo) * 0.30, yhi - (yhi - ylo) * 0.30
+                span = ax.fill_between(
+                    [ch - halfwidth, ch + halfwidth], [y0, y0], [y1, y1],
+                    facecolor='#7E57C2' if is_selected else '#F44336',
+                    alpha=0.32 if is_selected else 0.16,
+                    hatch='//', edgecolor='none', zorder=0.3,
+                )
+                self._nwk_manhole_artists.append(span)
+
+            if has_bar:
+                ln, = ax.plot([ch, ch], [invert, cover], color='#616161',
+                              linewidth=5.0, alpha=0.55, solid_capstyle='butt', zorder=3)
+                self._nwk_manhole_artists.append(ln)
+                mid_y = (cover + invert) / 2.0
+            else:
+                vl = ax.axvline(x=ch, color='#9E9E9E', linestyle=':',
+                                 linewidth=0.8, alpha=0.6, zorder=1)
+                self._nwk_manhole_artists.append(vl)
+                mid_y = sum(ax.get_ylim()) / 2.0
+
+            if self._nwk_show_id:
+                id_txt = ax.annotate(
+                    str(mh.get('id', '')), xy=(ch, mid_y), xytext=(-4, 0),
+                    textcoords='offset points', rotation=90, fontsize=6.5,
+                    ha='right', va='center', color='#212121', zorder=4,
+                )
+                self._nwk_manhole_artists.append(id_txt)
+
+            if has_bar and self._nwk_show_dti:
+                dti = cover - invert
+                dti_txt = ax.annotate(
+                    f'DTI {dti:.2f}', xy=(ch, mid_y), xytext=(4, 0),
+                    textcoords='offset points', rotation=90, fontsize=6.5,
+                    ha='left', va='center', color='#212121', zorder=4,
+                )
+                self._nwk_manhole_artists.append(dti_txt)
+
+        for mh in ghost_manholes:
+            ch      = mh['chainage']
+            cover   = mh.get('cover')
+            invert  = mh.get('invert')
+            dia     = mh.get('diameter_m')
+            has_cover = cover is not None and invert is not None and cover > invert
+            # No mapped Cover Level for this node? Still draw at LEAST as
+            # tall as its own pipe (invert to sill) rather than a bare
+            # full-height line with nothing to visually anchor it to.
+            top = cover if has_cover else (invert + dia if invert is not None and dia else None)
+
+            if invert is not None and top is not None:
+                ln, = ax.plot([ch, ch], [invert, top], color='#C62828',
+                              linewidth=4.5, linestyle=(0, (1, 1.2)),
+                              alpha=0.9, solid_capstyle='butt', zorder=3.5)
+                self._nwk_manhole_artists.append(ln)
+                mid_y = (invert + top) / 2.0
+            else:
+                vl = ax.axvline(x=ch, color='#C62828', linestyle=(0, (1, 1.2)),
+                                 linewidth=1.8, alpha=0.75, zorder=1)
+                self._nwk_manhole_artists.append(vl)
+                mid_y = sum(ax.get_ylim()) / 2.0
+
+            if self._nwk_show_id:
+                id_txt = ax.annotate(
+                    str(mh.get('id', '')), xy=(ch, mid_y), xytext=(-4, 0),
+                    textcoords='offset points', rotation=90, fontsize=6,
+                    style='italic', fontweight='bold', ha='right', va='center',
+                    color='#B71C1C', zorder=4,
+                    bbox=dict(boxstyle='round,pad=0.1', facecolor='white',
+                              alpha=0.7, edgecolor='none'),
+                )
+                self._nwk_manhole_artists.append(id_txt)
+
+            if has_cover and self._nwk_show_dti:
+                dti = cover - invert
+                dti_txt = ax.annotate(
+                    f'DTI {dti:.2f}', xy=(ch, mid_y), xytext=(4, 0),
+                    textcoords='offset points', rotation=90, fontsize=6,
+                    style='italic', fontweight='bold', ha='left', va='center',
+                    color='#B71C1C', zorder=4,
+                    bbox=dict(boxstyle='round,pad=0.1', facecolor='white',
+                              alpha=0.7, edgecolor='none'),
+                )
+                self._nwk_manhole_artists.append(dti_txt)
+
+    # ------------------------------------------------------------------ Flow Direction Arrows
+
+    _FLOW_WATCH_SIGNALS = (
+        'featureAdded', 'featuresDeleted', 'geometryChanged',
+        'attributeValueChanged', 'committedFeaturesAdded', 'editingStopped',
+    )
+
+    def _rewire_flow_arrow_watch(self, *_args):
+        """Re-points the live-edit listeners at whichever pipe/node layers
+        are currently selected, so adding/editing a feature on an
+        already-selected layer refreshes the arrows immediately — not just
+        when the layer dropdown itself is changed. Called whenever either
+        combo's layerChanged fires."""
+        for lyr in self._nwk_flow_watched_layers:
+            for sig_name in self._FLOW_WATCH_SIGNALS:
+                try:
+                    getattr(lyr, sig_name).disconnect(self._rebuild_flow_arrows)
+                except Exception:
+                    pass
+        self._nwk_flow_watched_layers = []
+
+        for lyr in (self._nwk_pipe_combo.currentLayer(), self._nwk_node_combo.currentLayer()):
+            if lyr is None:
+                continue
+            for sig_name in self._FLOW_WATCH_SIGNALS:
+                try:
+                    getattr(lyr, sig_name).connect(self._rebuild_flow_arrows)
+                except Exception:
+                    pass
+            self._nwk_flow_watched_layers.append(lyr)
+
+        # Pipe/node layer just switched — drop whatever arrows existed for
+        # the PREVIOUS layer before (re)building for the new one, rather
+        # than truncating/reusing the same layer object across a switch.
+        self._clear_flow_arrows()
+        self._rebuild_flow_arrows()
+
+    def _rebuild_flow_arrows(self, *_args):
+        """Auto-refreshes the Flow Direction Arrows layer — one rotated
+        arrow at each pipe's midpoint, pointing from its Upstream to
+        Downstream node — whenever the pipe/node layers, their US/DS/
+        node ID fields, or the layers' own data change. No user action
+        needed; ported from the standalone Network Processing plugin's
+        own Network Profile tab.
+
+        A pipe is skipped (no arrow drawn) if:
+          - its US or DS node ID is blank
+          - that ID doesn't match any feature on the node layer
+          - the matched node doesn't actually sit at one of the pipe's own
+            two end vertices (within NODE_SNAP_TOL) — i.e. the ID looks
+            valid but doesn't describe this pipe's own geometry, so the
+            "direction" it implies wouldn't mean anything.
+
+        NODE_SNAP_TOL is deliberately not survey-tight — real manhole/pipe
+        data is rarely snapped to sub-metre precision, so this only needs
+        to be small relative to typical pipe lengths to still catch a
+        genuinely wrong ID (one pointing at an unrelated node elsewhere in
+        the network, not just a few metres off this pipe's own end).
+        """
+        if not self._nwk_flow_direction_cb.isChecked():
+            self._clear_flow_arrows()
+            return
+
+        NODE_SNAP_TOL = 3.0  # metres
+
+        pipe_layer = self._nwk_pipe_combo.currentLayer()
+        node_layer = self._nwk_node_combo.currentLayer()
+        us_field   = self._nwk_us_node_field.currentField()
+        ds_field   = self._nwk_ds_node_field.currentField()
+        id_field   = self._nwk_manhole_id_field.currentField()
+
+        if not (pipe_layer and node_layer and us_field and ds_field and id_field):
+            self._clear_flow_arrows()
+            return
+
+        node_geoms = {}
+        for f in node_layer.getFeatures():
+            val = f[id_field]
+            if val is None:
+                continue
+            node_geoms[str(val).strip()] = f.geometry()
+
+        rows = []  # (mid_point_geom, pipe_fid, us_id, ds_id, rotation_deg)
+        n_total = n_missing_id = n_id_not_found = n_offset = 0
+        for pf in pipe_layer.getFeatures():
+            n_total += 1
+            geom = pf.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+
+            us_val = pf[us_field]
+            ds_val = pf[ds_field]
+            if us_val is None or ds_val is None:
+                n_missing_id += 1
+                continue
+            us_id = str(us_val).strip()
+            ds_id = str(ds_val).strip()
+            if not us_id or not ds_id:
+                n_missing_id += 1
+                continue
+
+            us_geom = node_geoms.get(us_id)
+            ds_geom = node_geoms.get(ds_id)
+            if us_geom is None or ds_geom is None:
+                n_id_not_found += 1
+                continue
+
+            if geom.isMultipart():
+                parts = geom.asMultiPolyline()
+                parts = [p for p in parts if p]
+                if not parts:
+                    continue
+                start_pt, end_pt = parts[0][0], parts[-1][-1]
+            else:
+                pts = geom.asPolyline()
+                if not pts:
+                    continue
+                start_pt, end_pt = pts[0], pts[-1]
+
+            us_pt = us_geom.asPoint()
+            ds_pt = ds_geom.asPoint()
+
+            # The US/DS node IDs must actually describe THIS pipe's own two
+            # ends (in either order) — otherwise the data doesn't make sense
+            # for this pipe and the direction would be meaningless.
+            us_at_start = us_pt.distance(start_pt) <= NODE_SNAP_TOL
+            us_at_end    = us_pt.distance(end_pt)   <= NODE_SNAP_TOL
+            ds_at_start  = ds_pt.distance(start_pt) <= NODE_SNAP_TOL
+            ds_at_end    = ds_pt.distance(end_pt)   <= NODE_SNAP_TOL
+            if not ((us_at_start and ds_at_end) or (us_at_end and ds_at_start)):
+                n_offset += 1
+                continue
+
+            dx = ds_pt.x() - us_pt.x()
+            dy = ds_pt.y() - us_pt.y()
+            if dx == 0 and dy == 0:
+                continue  # coincident nodes — no direction to show
+            # Geographic bearing (0 = North, clockwise) from standard math angle
+            rotation = (450 - math.degrees(math.atan2(dy, dx))) % 360
+
+            mid_geom = geom.interpolate(geom.length() / 2.0)
+            rows.append((mid_geom, pf.id(), us_id, ds_id, rotation))
+
+        try:
+            _level = Qgis.MessageLevel.Info if hasattr(Qgis, 'MessageLevel') else Qgis.Info
+            QgsMessageLog.logMessage(
+                f'Flow arrows: {len(rows)} shown of {n_total} pipes '
+                f'(skipped: {n_missing_id} missing ID, {n_id_not_found} ID not found on node layer, '
+                f'{n_offset} node not at pipe end beyond {NODE_SNAP_TOL:g}m).',
+                'Advanced Profile Tool', level=_level,
+            )
+        except Exception:
+            pass
+
+        if not rows:
+            self._clear_flow_arrows()
+            return
+
+        lyr = self._nwk_flow_arrow_layer
+        if lyr is None or QgsProject.instance().mapLayer(lyr.id()) is None:
+            lyr = QgsVectorLayer(
+                f'Point?crs={pipe_layer.crs().authid()}', 'Flow Direction Arrows', 'memory'
+            )
+            dp = lyr.dataProvider()
+            dp.addAttributes([
+                QgsField('pipe_fid', QVariant.Int),
+                QgsField('US_Node', QVariant.String, len=254),
+                QgsField('DS_Node', QVariant.String, len=254),
+                QgsField('rotation', QVariant.Double),
+            ])
+            lyr.updateFields()
+            sym = QgsMarkerSymbol.createSimple({
+                'name': 'arrow', 'color': '#37474F', 'outline_color': '#37474F', 'size': '4.2',
+            })
+            sym.setDataDefinedAngle(QgsProperty.fromField('rotation'))
+            lyr.renderer().setSymbol(sym)
+            QgsProject.instance().addMapLayer(lyr)
+            self._nwk_flow_arrow_layer = lyr
+
+        dp = lyr.dataProvider()
+        dp.truncate()
+        feats = []
+        for mid_geom, pipe_fid, us_id, ds_id, rotation in rows:
+            feat = QgsFeature(lyr.fields())
+            feat.setGeometry(mid_geom)
+            feat.setAttributes([pipe_fid, us_id, ds_id, rotation])
+            feats.append(feat)
+        dp.addFeatures(feats)
+        lyr.updateExtents()
+        lyr.triggerRepaint()
+
+    def _clear_flow_arrows(self):
+        lyr = self._nwk_flow_arrow_layer
+        if lyr is None:
+            return
+        try:
+            if QgsProject.instance().mapLayer(lyr.id()) is not None:
+                QgsProject.instance().removeMapLayer(lyr.id())
+        except Exception:
+            pass
+        self._nwk_flow_arrow_layer = None
+        # Removing the layer doesn't always force an immediate repaint, so
+        # the old arrows can stay visible on screen until something else
+        # happens to trigger a redraw — force one explicitly.
+        try:
+            self.canvas.refresh()
+        except Exception:
+            pass
+
     def _refresh_plot(self):
         """Restyle-only redraw. Every Profile Windows control (Auto,
         Y-range, Name, Data checklist, Show Difference, its Y1/Y2 combos)
         is wired straight to this one method."""
+        if self._active_tab == _TAB_NETWORK:
+            self._refresh_1d_plot()
+            return
         if not self._profile_chainages or not MATPLOTLIB_AVAILABLE:
             return
         self._plot(self._profile_chainages, self._profile_data_store,
@@ -2146,6 +3814,10 @@ class NormalProfileDock(QDockWidget):
                     self._edit_legend_label(*_lgd_hit)
                 return   # swallow single clicks on legend text too — never
                          # falls through to break/cursor/sketch placement
+        if (event.button == 1 and self._active_tab == _TAB_NETWORK
+                and event.inaxes is self.ax):
+            if self._try_select_ghost_manhole(event.xdata):
+                return
         if event.button == 2 and event.inaxes is self.ax:
             self._pan_press_px  = (event.x, event.y)
             self._pan_xlim0     = self.ax.get_xlim()
@@ -4026,6 +5698,9 @@ class NormalProfileDock(QDockWidget):
         QMessageBox.information(self, 'Results Saved', msg)
 
     def _run(self):
+        if self._active_tab == _TAB_NETWORK:
+            self._build_1d_profile(show_warnings=True)
+            return
         if self.profile_geom is None:
             QMessageBox.warning(self, 'Advanced Profile Tool', 'Draw a profile line first.')
             return
@@ -6323,13 +7998,25 @@ class AdvancedProfilePlugin:
             # the dock instance holding the only Python reference able to
             # remove it was about to be replaced, but the graphics item
             # itself doesn't go away on its own.
-            for _band_attr in ('_perm_band',):
+            for _band_attr in ('_perm_band', '_nwk_perm_band',
+                               '_nwk_ghost_map_band', '_nwk_ghost_pipe_band'):
                 _band = getattr(self.dock, _band_attr, None)
                 if _band is not None:
                     try:
                         self.dock.canvas.scene().removeItem(_band)
                     except Exception:
                         pass
+            # The auto-built Flow Direction Arrows layer stops being
+            # refreshed once this dock is gone — leaving it in the project
+            # would just show stale, no-longer-live data, so remove it on
+            # unload too.
+            _arrow_lyr = getattr(self.dock, '_nwk_flow_arrow_layer', None)
+            if _arrow_lyr is not None:
+                try:
+                    if QgsProject.instance().mapLayer(_arrow_lyr.id()) is not None:
+                        QgsProject.instance().removeMapLayer(_arrow_lyr.id())
+                except Exception:
+                    pass
             self.iface.removeDockWidget(self.dock)
             self.dock.deleteLater()
             self.dock = None

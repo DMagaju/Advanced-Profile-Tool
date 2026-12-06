@@ -13,9 +13,11 @@ Ctrl+Z      : remove the most-recently-added vertex (undo one click)
 import math
 
 from qgis.PyQt.QtCore import pyqtSignal, Qt
-from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtGui import QColor, QCursor
 from qgis.gui import QgsMapTool, QgsRubberBand
-from qgis.core import Qgis, QgsWkbTypes, QgsGeometry, QgsPointXY
+from qgis.core import (
+    Qgis, QgsWkbTypes, QgsGeometry, QgsPointXY, QgsRectangle, QgsFeatureRequest,
+)
 
 # ---------------------------------------------------------------------------
 # Geometry-type constants — Qgis.GeometryType (3.36+) with QgsWkbTypes fallback
@@ -50,6 +52,11 @@ try:
     _KEY_Z = Qt.Key.Key_Z
 except AttributeError:
     _KEY_Z = Qt.Key_Z  # type: ignore[attr-defined]
+
+try:
+    _POINTING_HAND_CURSOR = Qt.CursorShape.PointingHandCursor
+except AttributeError:
+    _POINTING_HAND_CURSOR = Qt.PointingHandCursor  # type: ignore[attr-defined]
 
 
 class ProfileLineTool(QgsMapTool):
@@ -158,6 +165,92 @@ class ProfileLineTool(QgsMapTool):
     def deactivate(self):
         self._temp_band.reset(_LINE_GEOM)
         super().deactivate()
+
+    def isEditTool(self):
+        return False
+
+    def isTransient(self):
+        return False
+
+
+class PipeChainTool(QgsMapTool):
+    """Click-to-select map tool for building a Network Profile (pipe
+    network long-section).
+
+    Unlike ProfileLineTool (a freehand digitizer), this tool never draws its
+    own geometry — it just reports which existing pipe FEATURE was clicked,
+    nearest-feature-within-tolerance, from whatever layer set_layer() points
+    it at. All the actual network logic (does this pipe connect to the last
+    one, which end is upstream, chainage bookkeeping) lives in the dock,
+    which is the only thing that knows about US/DS node fields. This keeps
+    the tool itself dumb/reusable, same division of responsibility as
+    ProfileLineTool.
+
+    Signals
+    -------
+    pipe_clicked(object, object, bool)
+        (QgsFeature or None, QgsPointXY, ctrl_held) — the nearest pipe
+        feature to a left-click, within tolerance, the raw click point
+        (used by the dock to orient the pipe if node lookup fails), and
+        whether Ctrl was held for THIS click (read straight off the mouse
+        event, not any focus-dependent key tracker, since that's the only
+        reliable way to know modifier state for a map-canvas click). The
+        dock uses ctrl_held to auto-trace every pipe downstream from the
+        clicked one instead of adding just that one pipe. feat is None if
+        nothing was within tolerance.
+    chain_finished()
+        Right-click or double-click — the dock treats this as 'done adding
+        pipes', not as a request to discard anything already added.
+    """
+
+    pipe_clicked   = pyqtSignal(object, object, bool)
+    chain_finished = pyqtSignal()
+
+    def __init__(self, canvas):
+        super().__init__(canvas)
+        self._canvas = canvas
+        self._layer  = None
+        self._click_tol_px = 10
+        # A plain pointing-hand cursor reads as 'click to pick a feature'
+        # far better than the bare crosshair QgsMapTool shows by default.
+        self.setCursor(QCursor(_POINTING_HAND_CURSOR))
+
+    def set_layer(self, layer):
+        self._layer = layer
+
+    def _nearest_feature(self, pt):
+        if self._layer is None:
+            return None
+        mupp = self._canvas.mapUnitsPerPixel()
+        tol  = self._click_tol_px * mupp
+        rect = QgsRectangle(pt.x() - tol, pt.y() - tol, pt.x() + tol, pt.y() + tol)
+        req  = QgsFeatureRequest().setFilterRect(rect)
+        click_geom = QgsGeometry.fromPointXY(pt)
+        best_feat, best_d = None, tol + 1.0
+        for feat in self._layer.getFeatures(req):
+            geom = feat.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            d = geom.distance(click_geom)
+            if d <= tol and d < best_d:
+                best_d, best_feat = d, feat
+        return best_feat
+
+    def canvasPressEvent(self, event):
+        if event.button() == _LEFT:
+            pt = QgsPointXY(self.toMapCoordinates(event.pos()))
+            feat = self._nearest_feature(pt)
+            ctrl_held = bool(event.modifiers() & _CTRL_MOD)
+            self.pipe_clicked.emit(feat, pt, ctrl_held)
+        elif event.button() == _RIGHT:
+            self.chain_finished.emit()
+
+    def canvasDoubleClickEvent(self, event):
+        if event.button() == _LEFT:
+            self.chain_finished.emit()
+
+    def reset(self):
+        pass
 
     def isEditTool(self):
         return False
