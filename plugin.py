@@ -624,6 +624,22 @@ class _CheckCombo(QComboBox):
         e.ignore()   # prevent accidental scroll changes
 
 
+def _is_deleted(widget):
+    """True if the underlying C++ object behind this PyQt-wrapped
+    widget has already been destroyed. Calling almost any method on
+    such a widget (isVisible(), sizeHint(), ...) is undefined behaviour
+    — it has caused a hard Windows access violation here, not a
+    catchable Python exception, so this must be checked BEFORE calling
+    anything else on it, not wrapped in a try/except afterwards."""
+    if widget is None:
+        return False
+    try:
+        import sip
+        return sip.isdeleted(widget)
+    except Exception:
+        return False
+
+
 class FlowLayout(QLayout):
     """Left-to-right layout that wraps onto a new line when it runs out of
     horizontal space, instead of clipping content or forcing a horizontal
@@ -638,7 +654,18 @@ class FlowLayout(QLayout):
     the dock narrow (to leave more room for the map canvas). Each child
     widget keeps its own real minimum size — this only changes how many
     fit on one line, never shrinks a control below what it actually
-    needs."""
+    needs.
+
+    A dock teardown/reload can destroy a child widget out from under
+    this layout while a pending resize/relayout event is still queued,
+    and calling sizeHint()/minimumSize() on a QWidgetItem whose widget's
+    C++ side is already gone is a hard access-violation crash, not a
+    catchable exception. addItem() below hooks each widget's destroyed()
+    signal so a torn-down item is dropped from self._items immediately
+    (a plain Python list operation — no Qt call on the dying widget),
+    and _is_visible() double-checks with _is_deleted() as a second line
+    of defence before anything in this class calls another method on an
+    item's widget."""
 
     def __init__(self, parent=None, margin=0, h_spacing=6, v_spacing=6):
         super().__init__(parent)
@@ -649,6 +676,15 @@ class FlowLayout(QLayout):
 
     def addItem(self, item):
         self._items.append(item)
+        w = item.widget()
+        if w is not None:
+            w.destroyed.connect(lambda _obj=None, _item=item: self._on_child_destroyed(_item))
+
+    def _on_child_destroyed(self, item):
+        try:
+            self._items.remove(item)
+        except ValueError:
+            pass
 
     def horizontalSpacing(self):
         return self._h_spacing
@@ -709,6 +745,8 @@ class FlowLayout(QLayout):
         # widget, which is what the shared-row use case above actually
         # needs.
         w = item.widget()
+        if w is not None and _is_deleted(w):
+            return False
         return w is None or not w.isHidden()
 
     def minimumSize(self):
